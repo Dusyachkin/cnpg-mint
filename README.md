@@ -4,7 +4,7 @@
 [![Tests](https://github.com/Dusyachkin/cnpg-mint/actions/workflows/test.yml/badge.svg)](https://github.com/Dusyachkin/cnpg-mint/actions/workflows/test.yml)
 [![Release](https://img.shields.io/github/v/release/Dusyachkin/cnpg-mint)](https://github.com/Dusyachkin/cnpg-mint/releases/latest)
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/cnpg-mint)](https://artifacthub.io/packages/helm/cnpg-mint/cnpg-mint)
-[![Go Report Card](https://goreportcard.com/badge/github.com/Dusyachkin/cnpg-mint)](https://goreportcard.com/report/github.com/Dusyachkin/cnpg-mint)
+[![Go Reference](https://pkg.go.dev/badge/github.com/Dusyachkin/cnpg-mint.svg)](https://pkg.go.dev/github.com/Dusyachkin/cnpg-mint)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 **cnpg-mint** is a Kubernetes operator for automated disaster recovery (DR) verification of [CloudNativePG](https://cloudnative-pg.io/) backups.
