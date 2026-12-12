@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="cnpg-mint logo">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e3a5f"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="mintGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5eead4"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Kubernetes-inspired rounded hexagon shield -->
+  <path d="M256 28 L448 139 C460 146 468 159 468 173 L468 339 C468 353 460 366 448 373 L256 484 L64 373 C52 366 44 353 44 339 L44 173 C44 159 52 146 64 139 Z"
+        fill="url(#bgGrad)" stroke="url(#ringGrad)" stroke-width="18" stroke-linejoin="round"/>
+
+  <!-- Subtle inner database cylinder silhouette -->
+  <ellipse cx="256" cy="164" rx="108" ry="30" fill="none" stroke="#336791" stroke-width="14"/>
+  <path d="M148 164 L148 332 C148 349 196 362 256 362 C316 362 364 349 364 332 L364 164"
+        fill="none" stroke="#336791" stroke-width="14" stroke-linecap="round"/>
+  <path d="M148 220 C148 237 196 250 256 250 C316 250 364 237 364 220"
+        fill="none" stroke="#336791" stroke-width="10" stroke-opacity="0.7"/>
+  <path d="M148 276 C148 293 196 306 256 306 C316 306 364 293 364 276"
+        fill="none" stroke="#336791" stroke-width="10" stroke-opacity="0.7"/>
+
+  <!-- Mint verification seal badge (verified / mint condition) -->
+  <circle cx="328" cy="322" r="78" fill="#0f172a"/>
+  <circle cx="328" cy="322" r="66" fill="url(#mintGrad)"/>
+  <path d="M294 323 L318 347 L366 297"
+        fill="none" stroke="#0f172a" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
