@@ -18,7 +18,7 @@ spec:
       objectStoreName: app-prod-ro-store
       serverName: app-pg
   recovery:
-    imageName: ghcr.io/cloudnative-pg/postgresql:16.4
+    imageName: ghcr.io/cloudnative-pg/postgresql:17.2
     storageSize: 50Gi
     resources:
       requests:

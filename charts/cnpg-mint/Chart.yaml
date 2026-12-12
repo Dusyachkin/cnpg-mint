@@ -2,8 +2,8 @@ apiVersion: v2
 name: cnpg-mint
 description: Automated disaster recovery verification operator for CloudNativePG
 type: application
-version: 0.1.1
-appVersion: "v0.1.1"
+version: 0.1.2
+appVersion: "v0.1.2"
 kubeVersion: ">=1.28.0-0"
 home: https://github.com/Dusyachkin/cnpg-mint
 sources:
@@ -25,7 +25,6 @@ annotations:
   artifacthub.io/category: database
   artifacthub.io/license: Apache-2.0
   artifacthub.io/operator: "true"
-  artifacthub.io/alternativeName: cnpg-backup-verification
   artifacthub.io/crds: |
     - kind: RecoveryPolicy
       version: v1alpha1
@@ -39,9 +38,9 @@ annotations:
       description: Tracks a single ephemeral restore, verification (pg_amcheck + SQL assertions), and cleanup lifecycle.
   artifacthub.io/images: |
     - name: cnpg-mint
-      image: ghcr.io/dusyachkin/cnpg-mint:v0.1.1
+      image: ghcr.io/dusyachkin/cnpg-mint:v0.1.2
     - name: cnpg-mint-worker
-      image: ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.1
+      image: ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.2
   artifacthub.io/links: |
     - name: Documentation
       url: https://github.com/Dusyachkin/cnpg-mint#readme
@@ -50,7 +49,7 @@ annotations:
     - name: Security Policy
       url: https://github.com/Dusyachkin/cnpg-mint/blob/main/SECURITY.md
   artifacthub.io/changes: |
+    - kind: fixed
+      description: Removed invalid artifacthub.io/alternativeName annotation so Artifact Hub indexes the chart cleanly
     - kind: added
-      description: Artifact Hub metadata, chart README, and values.schema.json validation
-    - kind: added
-      description: Automated CloudNativePG DR verification operator with pg_amcheck, read-only SQL assertions, RTO/RPO metrics, and quarantine NetworkPolicies
+      description: Alpha status notice, compatibility matrix, read-only ObjectStore quickstart examples, and ROADMAP.md
