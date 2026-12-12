@@ -1,0 +1,31 @@
+# Example read-only S3 credentials and CloudNativePG barman-cloud ObjectStore
+# for the cnpg-mint quarantine namespace.
+#
+# IMPORTANT: Always use dedicated READ-ONLY credentials (s3:GetObject, s3:ListBucket).
+# Never grant s3:PutObject or s3:DeleteObject to the quarantine namespace.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: orders-prod-ro-s3-creds
+  namespace: cnpg-mint-quarantine
+type: Opaque
+stringData:
+  ACCESS_KEY_ID: "REPLACE_WITH_RO_ACCESS_KEY"
+  ACCESS_SECRET_KEY: "REPLACE_WITH_RO_SECRET_KEY"
+---
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: orders-prod-ro-store
+  namespace: cnpg-mint-quarantine
+spec:
+  configuration:
+    destinationPath: "s3://prod-pg-backups/orders/"
+    endpointURL: "https://s3.example.internal"
+    s3Credentials:
+      accessKeyId:
+        name: orders-prod-ro-s3-creds
+        key: ACCESS_KEY_ID
+      secretAccessKey:
+        name: orders-prod-ro-s3-creds
+        key: ACCESS_SECRET_KEY

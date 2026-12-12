@@ -7,6 +7,9 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/Dusyachkin/cnpg-mint.svg)](https://pkg.go.dev/github.com/Dusyachkin/cnpg-mint)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
+> [!NOTE]
+> **Status: Alpha (`v1alpha1`)** — `cnpg-mint` is under active development. CRD schemas (`cnpg-mint.io/v1alpha1`) and Helm values may evolve before `v1beta1`. Always run it in a dedicated quarantine namespace with **read-only** backup credentials.
+
 **cnpg-mint** is a Kubernetes operator for automated disaster recovery (DR) verification of [CloudNativePG](https://cloudnative-pg.io/) backups.
 
 It continuously restores your PostgreSQL backups into an isolated quarantine namespace, runs structural corruption checks (`pg_amcheck`) and read-only SQL assertions, measures real **RTO** and **RPO**, exports Prometheus metrics, and cleans up every ephemeral resource automatically.
@@ -51,11 +54,18 @@ flowchart LR
   - Optional default-deny quarantine `NetworkPolicy` bundle isolating ephemeral PostgreSQL pods and verification Jobs (worker pods have zero egress to S3 or the Kubernetes API server).
 - **Prometheus metrics** via a cache-backed collector (survives restarts, leaves no stale series when policies are deleted).
 
-## Prerequisites
+## Prerequisites & Compatibility
 
-- Kubernetes 1.28+
+- Kubernetes `1.28+`
 - [CloudNativePG](https://cloudnative-pg.io/) operator installed
 - Read-only backup `ObjectStore` (e.g. via `plugin-barman-cloud`) configured in the quarantine namespace
+
+| Component | Supported / Tested | Notes |
+|---|---|---|
+| Kubernetes | `1.28+` | Built against `k8s.io/api v0.37` |
+| CloudNativePG | `postgresql.cnpg.io/v1` | Built against `cloudnative-pg/api v1.31.0` |
+| Backup Plugins | CNPG-I (`plugin-barman-cloud`, generic external cluster plugins) | Uses `ObjectStore` or generic CNPG-I plugin parameters |
+| PostgreSQL | `14` – `18` | Worker ships `postgresql-client-18` (`pg_amcheck`, `psql`) |
 
 ## Installation
 
@@ -93,7 +103,7 @@ kubectl apply -f https://github.com/Dusyachkin/cnpg-mint/releases/latest/downloa
 
 ## Quick Start
 
-1. Create a read-only `ObjectStore` in your quarantine namespace (never grant write access to production WAL archives).
+1. Create a **read-only** `ObjectStore` in your quarantine namespace (never grant write or delete access to production WAL archives). See [examples/quickstart/ro-objectstore.yaml](examples/quickstart/ro-objectstore.yaml) and the minimal S3 IAM policy in [examples/quickstart/s3-readonly-policy.json](examples/quickstart/s3-readonly-policy.json).
 2. Apply a `RecoveryPolicy`:
 
 ```yaml
@@ -171,6 +181,13 @@ A ready-to-use Prometheus Operator `PrometheusRule` example (alerting on failed 
 ```bash
 kubectl apply -f examples/monitoring/prometheusrule.yaml
 ```
+
+## Known Limitations
+
+- **Alpha API (`v1alpha1`)**: CRD fields and Helm values may change before `v1beta1`.
+- **CNPG-I recovery only**: `cnpg-mint` targets modern CNPG-I backup plugins (`barmancloud.cnpg.io/v1` `ObjectStore` and generic CNPG-I plugins) rather than the deprecated in-tree `barmanObjectStore` block on `Cluster`.
+- **Storage headroom**: Each active DR drill provisions a full ephemeral PVC in the quarantine namespace (`spec.recovery.storageSize`). Use `--max-concurrent` (default `1`) to bound storage and compute usage across many databases.
+- **No PII anonymization / clone distribution yet**: `v0.1` focuses strictly on DR verification (`DrillOnly`). See [ROADMAP.md](ROADMAP.md) for upcoming milestones.
 
 ## Development
 

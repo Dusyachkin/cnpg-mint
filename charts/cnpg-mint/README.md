@@ -1,5 +1,7 @@
 # cnpg-mint Helm Chart
 
+> **Status: Alpha (`v1alpha1`)** — `cnpg-mint` is under active development. CRD schemas and Helm values may evolve before `v1beta1`. Always run it in a dedicated quarantine namespace with **read-only** backup credentials.
+
 Automated disaster recovery (DR) verification operator for [CloudNativePG](https://cloudnative-pg.io/).
 
 **cnpg-mint** periodically restores PostgreSQL backups into an isolated quarantine namespace, runs structural corruption checks (`pg_amcheck`) and fail-closed read-only SQL assertions, measures real **RTO** and **RPO** from PostgreSQL recovery logs, exports Prometheus metrics, and cleans up all ephemeral resources automatically.
