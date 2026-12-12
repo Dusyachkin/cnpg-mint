@@ -1,39 +1,86 @@
-# cnpg-mint
+<a name="top"></a>
+<h1 align="center">🌿 cnpg-mint</h1>
 
-[![Lint](https://github.com/Dusyachkin/cnpg-mint/actions/workflows/lint.yml/badge.svg)](https://github.com/Dusyachkin/cnpg-mint/actions/workflows/lint.yml)
-[![Tests](https://github.com/Dusyachkin/cnpg-mint/actions/workflows/test.yml/badge.svg)](https://github.com/Dusyachkin/cnpg-mint/actions/workflows/test.yml)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+<p align="center">
+  <strong>Your backup succeeded. Can you restore it?</strong><br>
+  Automated disaster recovery verification for <a href="https://cloudnative-pg.io/">CloudNativePG</a> on Kubernetes.
+</p>
 
-**cnpg-mint** is a Kubernetes operator for automated disaster recovery (DR) verification of [CloudNativePG](https://cloudnative-pg.io/) backups.
+<p align="center">
+  <a href="https://github.com/Dusyachkin/cnpg-mint/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/Dusyachkin/cnpg-mint?label=release&amp;color=76E5BB&amp;style=flat-square&amp;labelColor=163337"></a>
+  <a href="https://github.com/Dusyachkin/cnpg-mint/actions/workflows/test.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/Dusyachkin/cnpg-mint/test.yml?label=tests&amp;style=flat-square&amp;labelColor=163337"></a>
+  <a href="https://github.com/Dusyachkin/cnpg-mint/actions/workflows/lint.yml"><img alt="Lint" src="https://img.shields.io/github/actions/workflow/status/Dusyachkin/cnpg-mint/lint.yml?label=lint&amp;style=flat-square&amp;labelColor=163337"></a>
+  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/badge/license-Apache_2.0-76E5BB?style=flat-square&amp;labelColor=163337"></a>
+</p>
 
-It continuously restores your PostgreSQL backups into an isolated quarantine namespace, runs structural corruption checks (`pg_amcheck`) and read-only SQL assertions, measures real **RTO** and **RPO**, exports Prometheus metrics, and cleans up every ephemeral resource automatically.
+<p align="center">
+  <a href="#features">Features</a> &nbsp;·&nbsp;
+  <a href="#installation">Installation</a> &nbsp;·&nbsp;
+  <a href="#quick-start"><strong>Quick start</strong></a> &nbsp;·&nbsp;
+  <a href="#prometheus-metrics">Metrics</a> &nbsp;·&nbsp;
+  <a href="#development">Development</a>
+</p>
+
+---
+
+**cnpg-mint** is a Kubernetes operator that restores PostgreSQL backups into a dedicated quarantine namespace, runs integrity checks and read-only SQL assertions, and measures recovery time and data freshness. It exports the results to Prometheus and cleans up the temporary resources automatically.
+
+```mermaid
+flowchart LR
+    A[("Backup + WAL")] -->|Restore| B[("PostgreSQL")]
+    B --> C["pg_amcheck"]
+    B --> D["SQL assertions"]
+    B --> E["RTO / RPO"]
+    C --> F["Drill result"]
+    D --> F
+    E --> F
+    classDef source fill:#153337,stroke:#36726C,color:#E2FFF6
+    classDef check fill:#E8F6F1,stroke:#70B69F,color:#163B33
+    classDef result fill:#76E5BB,stroke:#288366,color:#0F352C
+    class A,B source
+    class C,D,E check
+    class F result
+```
 
 ## Features
 
-- **Declarative DR drills** via `RecoveryPolicy` (cron schedule, concurrency policy, retention limits) and `RecoveryRun` (phase state machine: `Pending → Queued → Restoring → Verifying → CleaningUp → Succeeded/Failed`).
-- **CNPG-I plugin recovery** supporting `barman-cloud.cloudnative-pg.io` (`ObjectStore`) and generic CNPG external cluster plugins.
-- **Automated verification worker (`cnpg-mint-worker`)**:
-  - Structural B-tree / heap integrity checks via `pg_amcheck --install-missing`.
-  - Fail-closed read-only SQL assertions (`BEGIN TRANSACTION READ ONLY`, strictly expecting 1 row × 1 boolean column = `true`) without leaking row data into Kubernetes status.
-- **Measured RTO & technical RPO** extracted from PostgreSQL recovery logs, evaluated against configurable `rtoThreshold` and `rpoThreshold`.
-- **Serialized queue & Reaper**: prevents resource storms across many databases via `--max-concurrent`, enforces queue/recovery/verify/total timeouts, and garbage-collects orphaned clusters/jobs.
-- **Defense-in-depth security**:
-  - Strictly namespace-scoped RBAC (no `ClusterRole` on `Secret`).
-  - Pod Security Standards (`restricted`) for both the controller and verification Jobs.
-  - Optional default-deny quarantine `NetworkPolicy` bundle isolating ephemeral PostgreSQL pods and verification Jobs (worker pods have zero egress to S3 or the Kubernetes API server).
-- **Prometheus metrics** via a cache-backed collector (survives restarts, leaves no stale series when policies are deleted).
+- **Scheduled and on-demand drills.** Define cron schedules, concurrency, and history limits with `RecoveryPolicy`. Each `RecoveryRun` tracks one drill from queue to cleanup.
+- **CNPG-I recovery.** Restore from a Barman Cloud `ObjectStore` (`barman-cloud.cloudnative-pg.io`) or another CNPG external cluster plugin.
+- **Integrity checks.** The `cnpg-mint-worker` runs `pg_amcheck --install-missing` to check B-trees and heap data.
+- **Read-only SQL assertions.** Each query runs in a read-only transaction and must return exactly **one row, one boolean column, and `true`**. Returned values stay out of Kubernetes status.
+- **Recovery targets.** Compare recovery time and technical recovery point age against `rtoThreshold` and `rpoThreshold`.
+- **Queue and cleanup.** Limit concurrent restores with `--max-concurrent`. The operator enforces queue, recovery, verification, and total timeouts. A reaper removes orphaned clusters and Jobs.
+- **Prometheus metrics.** The collector reads policy status from the cache, preserving drill results across restarts and dropping gauges for deleted policies.
 
-## Prerequisites
+<details>
+<summary><strong>Run lifecycle</strong></summary>
 
-- Kubernetes 1.28+
-- [CloudNativePG](https://cloudnative-pg.io/) operator installed
-- Read-only backup `ObjectStore` (e.g. via `plugin-barman-cloud`) configured in the quarantine namespace
+`Pending` → `Queued` → `Restoring` → `Verifying` → `CleaningUp`
+
+The run ends in `DrillOnlySucceeded` or `Failed`.
+
+</details>
+
+<details>
+<summary><strong>Security and isolation</strong></summary>
+
+- Namespace-scoped RBAC for drill resources, with no cluster-wide access to Secrets.
+- Restricted Pod Security Standards for the controller and verification Jobs.
+- Optional default-deny `NetworkPolicy` bundle for quarantine workloads. Worker pods can reach DNS and PostgreSQL, with no direct access to S3 or the Kubernetes API server under these policies.
+
+</details>
 
 ## Installation
 
-### Helm (OCI registry — recommended)
+### Prerequisites
 
-Install into a dedicated quarantine namespace:
+- Kubernetes 1.28+
+- [CloudNativePG](https://cloudnative-pg.io/) operator installed
+- Read-only backup [`ObjectStore`](https://cloudnative-pg.io/plugin-barman-cloud/docs/object_stores/) in the quarantine namespace for Barman Cloud recovery
+
+### Helm · recommended
+
+Install into a dedicated quarantine namespace.
 
 ```bash
 helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
@@ -41,7 +88,12 @@ helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
   --create-namespace
 ```
 
-To also enable a Prometheus `ServiceMonitor` and the opinionated quarantine `NetworkPolicy` set:
+[Explore Helm values](charts/cnpg-mint/values.yaml)
+
+<details>
+<summary><strong>Helm with ServiceMonitor and quarantine network policies</strong></summary>
+
+Replace the example CIDRs with your Kubernetes API server and object storage endpoints.
 
 ```bash
 helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
@@ -53,20 +105,31 @@ helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
   --set 'quarantineNetworkPolicies.objectStore.cidrs[0]=203.0.113.20/32'
 ```
 
-See [charts/cnpg-mint/values.yaml](charts/cnpg-mint/values.yaml) for all configuration options.
+</details>
 
-### Static YAML manifest
+<details>
+<summary><strong>Static YAML manifest</strong></summary>
 
 ```bash
 kubectl apply -f https://github.com/Dusyachkin/cnpg-mint/releases/latest/download/install.yaml
 ```
 
-> **Note:** The static bundle installs into the `cnpg-mint-system` namespace by default. For custom namespaces, Prometheus `ServiceMonitor`, or quarantine `NetworkPolicy` configuration, prefer the Helm chart.
+The static bundle uses `cnpg-mint-system` by default. Use that namespace in the quick start below. Helm supports custom namespaces, Prometheus `ServiceMonitor`, and quarantine `NetworkPolicy` configuration.
 
-## Quick Start
+</details>
 
-1. Create a read-only `ObjectStore` in your quarantine namespace (never grant write access to production WAL archives).
-2. Apply a `RecoveryPolicy`:
+## Quick start
+
+### 1. Configure the backup source
+
+Create a read-only `ObjectStore` in your quarantine namespace.
+
+> [!WARNING]
+> Never grant write access to production WAL archives.
+
+### 2. Define a recovery policy
+
+Save the example as `policy.yaml`. Adjust the backup source, PostgreSQL image, storage, and SQL assertion for your database.
 
 ```yaml
 apiVersion: cnpg-mint.io/v1alpha1
@@ -112,7 +175,13 @@ spec:
     total: 90m
 ```
 
-3. Trigger an on-demand run (or wait for the cron schedule) and watch progress:
+```bash
+kubectl apply -f policy.yaml
+```
+
+### 3. Trigger a drill
+
+Run a drill now or wait for the next scheduled run.
 
 ```bash
 kubectl -n cnpg-mint-quarantine create -f - <<EOF
@@ -128,15 +197,18 @@ EOF
 kubectl -n cnpg-mint-quarantine get recoverypolicies,recoveryruns
 ```
 
-## Prometheus Metrics
+## Prometheus metrics
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
 | `cnpg_mint_drill_status` | Gauge | `policy`, `namespace` | Latest drill result (`1` = passed, `0` = failed) |
 | `cnpg_mint_drill_last_success_timestamp_seconds` | Gauge | `policy`, `namespace` | Unix timestamp of the last successful DR drill |
-| `cnpg_mint_drill_rto_seconds` | Gauge | `policy`, `namespace` | Measured Recovery Time Objective in seconds |
-| `cnpg_mint_drill_rpo_seconds` | Gauge | `policy`, `namespace` | Measured technical Recovery Point Objective in seconds |
+| `cnpg_mint_drill_rto_seconds` | Gauge | `policy`, `namespace` | Time from restore start to a healthy cluster |
+| `cnpg_mint_drill_rpo_seconds` | Gauge | `policy`, `namespace` | Age of the recovery point from PostgreSQL logs |
 | `cnpg_mint_runs_total` | Counter | `policy`, `phase`, `result` | Total completed `RecoveryRun` transitions |
+
+> [!NOTE]
+> If the logs contain no usable recovery timestamp, the operator skips the RPO threshold and omits the RPO metric.
 
 ## Development
 
@@ -147,21 +219,26 @@ make helm-lint        # Sync CRDs into Helm chart and run helm lint
 make build-installer  # Render dist/install.yaml locally
 ```
 
-### Releasing
+<details>
+<summary><strong>Releases and provenance</strong></summary>
 
-Pushing a signed SemVer tag (`vX.Y.Z`) triggers `.github/workflows/release.yml`, which automatically:
+Pushing a signed SemVer tag (`vX.Y.Z`) triggers the [release workflow](.github/workflows/release.yml). The workflow performs three steps.
 
 1. Builds and pushes multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/dusyachkin/cnpg-mint` and `ghcr.io/dusyachkin/cnpg-mint-worker`, attaching SLSA build provenance attestations.
 2. Packages, attests, and pushes the Helm chart to `oci://ghcr.io/dusyachkin/charts/cnpg-mint`.
 3. Builds and attests `dist/install.yaml` with pinned manager and worker image tags and publishes a GitHub Release with SHA-256 checksums.
 
-Users can verify release artifacts with the GitHub CLI:
+Verify the release images with the GitHub CLI.
 
 ```bash
 gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint:v0.1.0 --owner Dusyachkin
 gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.0 --owner Dusyachkin
 ```
 
-## License
+</details>
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+---
+
+<p align="center">
+  <a href="LICENSE">Apache License 2.0</a> &nbsp;·&nbsp; <a href="#top">Back to top ↑</a>
+</p>
