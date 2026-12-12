@@ -12,7 +12,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -26,7 +25,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 	It("drives a full happy path Pending -> Queued -> Restoring -> Verifying -> CleaningUp -> DrillOnlySucceeded", func() {
 		ns := createTestNamespace("run-happy")
 		policy := newTestPolicy(ns, "payments-db", "0 3 * * *")
-		policy.Spec.Verify.Enabled = ptr.To(true)
+		policy.Spec.Verify.Enabled = new(true)
 		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
 
 		run := &v1alpha1.RecoveryRun{
@@ -99,16 +98,16 @@ var _ = Describe("RecoveryRun Controller", func() {
 		var job batchv1.Job
 		Expect(k8sClient.Get(ctx, jobKey, &job)).To(Succeed())
 		podSpec := job.Spec.Template.Spec
-		Expect(podSpec.AutomountServiceAccountToken).To(Equal(ptr.To(false)))
+		Expect(podSpec.AutomountServiceAccountToken).To(Equal(new(false)))
 		Expect(podSpec.SecurityContext).NotTo(BeNil())
-		Expect(podSpec.SecurityContext.RunAsNonRoot).To(Equal(ptr.To(true)))
+		Expect(podSpec.SecurityContext.RunAsNonRoot).To(Equal(new(true)))
 		Expect(podSpec.SecurityContext.SeccompProfile).NotTo(BeNil())
 		Expect(podSpec.SecurityContext.SeccompProfile.Type).To(Equal(corev1.SeccompProfileTypeRuntimeDefault))
 		Expect(podSpec.Containers).To(HaveLen(1))
 		cSec := podSpec.Containers[0].SecurityContext
 		Expect(cSec).NotTo(BeNil())
-		Expect(cSec.AllowPrivilegeEscalation).To(Equal(ptr.To(false)))
-		Expect(cSec.ReadOnlyRootFilesystem).To(Equal(ptr.To(true)))
+		Expect(cSec.AllowPrivilegeEscalation).To(Equal(new(false)))
+		Expect(cSec.ReadOnlyRootFilesystem).To(Equal(new(true)))
 		Expect(cSec.Capabilities).NotTo(BeNil())
 		Expect(cSec.Capabilities.Drop).To(ContainElement(corev1.Capability("ALL")))
 
@@ -167,8 +166,8 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
 		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
 		Expect(run.Status.Drill.Passed).To(BeTrue())
-		Expect(run.Status.Drill.AmcheckPassed).To(Equal(ptr.To(true)))
-		Expect(run.Status.Drill.AssertionsPassed).To(Equal(ptr.To(true)))
+		Expect(run.Status.Drill.AmcheckPassed).To(Equal(new(true)))
+		Expect(run.Status.Drill.AssertionsPassed).To(Equal(new(true)))
 		Expect(run.Status.Drill.Message).To(Equal("All checks passed"))
 
 		By("reconciling CleaningUp -> deletes Cluster and Job, reaches DrillOnlySucceeded, and removes finalizer")

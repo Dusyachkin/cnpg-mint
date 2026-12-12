@@ -18,7 +18,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -301,7 +300,7 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 
 	run.Status.RecoveryCompletedAt = &metav1.Time{Time: now}
 	run.Status.Drill = &v1alpha1.DrillStatus{
-		RTOSeconds: ptr.To(rtoSeconds),
+		RTOSeconds: new(rtoSeconds),
 		RPOSeconds: rpoSeconds,
 	}
 
@@ -396,8 +395,8 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 	if run.Status.Drill == nil {
 		run.Status.Drill = &v1alpha1.DrillStatus{}
 	}
-	run.Status.Drill.AmcheckPassed = ptr.To(workerRes.AmcheckPassed)
-	run.Status.Drill.AssertionsPassed = ptr.To(workerRes.AssertionsPassed)
+	run.Status.Drill.AmcheckPassed = new(workerRes.AmcheckPassed)
+	run.Status.Drill.AssertionsPassed = new(workerRes.AssertionsPassed)
 
 	var rtoSec int64
 	if run.Status.Drill.RTOSeconds != nil {
@@ -713,7 +712,7 @@ func sortQueuedRuns(runs []v1alpha1.RecoveryRun) {
 		if c := queuedTime(&a).Compare(queuedTime(&b)); c != 0 {
 			return c
 		}
-		if c := a.CreationTimestamp.Time.Compare(b.CreationTimestamp.Time); c != 0 {
+		if c := a.CreationTimestamp.Compare(b.CreationTimestamp.Time); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Name, b.Name)

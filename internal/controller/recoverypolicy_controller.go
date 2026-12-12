@@ -15,7 +15,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -290,10 +289,10 @@ func syncLastDrill(policy *v1alpha1.RecoveryPolicy, runs []v1alpha1.RecoveryRun)
 	}
 	if latest.Status.Drill != nil {
 		if latest.Status.Drill.RTOSeconds != nil {
-			summary.RTOSeconds = ptr.To(*latest.Status.Drill.RTOSeconds)
+			summary.RTOSeconds = new(*latest.Status.Drill.RTOSeconds)
 		}
 		if latest.Status.Drill.RPOSeconds != nil {
-			summary.RPOSeconds = ptr.To(*latest.Status.Drill.RPOSeconds)
+			summary.RPOSeconds = new(*latest.Status.Drill.RPOSeconds)
 		}
 		if latest.Status.Drill.Message != "" {
 			summary.Message = latest.Status.Drill.Message
@@ -361,7 +360,7 @@ func sortRunsNewestFirst(runs []v1alpha1.RecoveryRun) {
 		if c := runCompletedTime(&b).Compare(runCompletedTime(&a)); c != 0 {
 			return c
 		}
-		if c := b.CreationTimestamp.Time.Compare(a.CreationTimestamp.Time); c != 0 {
+		if c := b.CreationTimestamp.Compare(a.CreationTimestamp.Time); c != 0 {
 			return c
 		}
 		return cmp.Compare(b.Name, a.Name)

@@ -8,7 +8,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 )
@@ -36,7 +35,7 @@ func basePolicyAndRun() (*v1alpha1.RecoveryPolicy, *v1alpha1.RecoveryRun) {
 			Recovery: v1alpha1.RecoverySpec{
 				ImageName:        "ghcr.io/cloudnative-pg/postgresql:18.1",
 				StorageSize:      resource.MustParse("50Gi"),
-				StorageClassName: ptr.To("fast-nvme"),
+				StorageClassName: new("fast-nvme"),
 				Resources: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("1"),
@@ -242,7 +241,7 @@ func TestBuildQuarantineCluster_PluginSourceAndRecoveryTarget(t *testing.T) {
 			TargetName: "before-migration",
 			TargetXID:  "42000",
 			TargetTLI:  "latest",
-			Exclusive:  ptr.To(true),
+			Exclusive:  new(true),
 		},
 	}
 
