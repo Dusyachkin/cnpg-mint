@@ -1,0 +1,44 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: cnpg-mint-alerts
+  namespace: cnpg-mint-quarantine
+  labels:
+    app.kubernetes.io/name: cnpg-mint
+spec:
+  groups:
+    - name: cnpg-mint.dr-verification
+      rules:
+        - alert: CnpgMintDrillFailed
+          expr: cnpg_mint_drill_status == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "CNPG DR verification drill failed ({{ $labels.namespace }}/{{ $labels.policy }})"
+            description: >-
+              The latest disaster recovery drill for RecoveryPolicy {{ $labels.policy }}
+              in namespace {{ $labels.namespace }} failed. Inspect the latest RecoveryRun
+              status and verification job logs.
+
+        - alert: CnpgMintDrillStale
+          expr: (time() - cnpg_mint_drill_last_success_timestamp_seconds) > 129600
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "CNPG DR verification drill is stale ({{ $labels.namespace }}/{{ $labels.policy }})"
+            description: >-
+              RecoveryPolicy {{ $labels.policy }} in namespace {{ $labels.namespace }}
+              has not recorded a successful DR verification drill for more than 36 hours.
+
+        - alert: CnpgMintRunFailures
+          expr: increase(cnpg_mint_runs_total{result="failed"}[24h]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "CNPG DR verification runs failed in the last 24h ({{ $labels.policy }})"
+            description: >-
+              RecoveryPolicy {{ $labels.policy }} recorded {{ $value | printf "%.0f" }} failed
+              RecoveryRun transition(s) in phase {{ $labels.phase }} over the past 24 hours.

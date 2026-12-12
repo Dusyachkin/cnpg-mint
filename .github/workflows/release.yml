@@ -101,9 +101,15 @@ jobs:
         run: |
           OWNER_LOWER="${GITHUB_REPOSITORY_OWNER,,}"
           CHART_VERSION="${GITHUB_REF_NAME#v}"
-          helm lint charts/cnpg-mint
+          CHART_TMP="$(mktemp -d)"
+          trap 'rm -rf "${CHART_TMP}"' EXIT
+          cp -R charts/cnpg-mint "${CHART_TMP}/cnpg-mint"
+          sed -i -E \
+            "s|(ghcr\\.io/[^/]+/cnpg-mint(-worker)?):v[^[:space:]]+|\\1:${GITHUB_REF_NAME}|g" \
+            "${CHART_TMP}/cnpg-mint/Chart.yaml"
+          helm lint "${CHART_TMP}/cnpg-mint"
           mkdir -p dist
-          helm package charts/cnpg-mint \
+          helm package "${CHART_TMP}/cnpg-mint" \
             --version "${CHART_VERSION}" \
             --app-version "${GITHUB_REF_NAME}" \
             --destination dist
@@ -118,6 +124,19 @@ jobs:
             -u "${GITHUB_ACTOR}" --password-stdin
           helm push "dist/cnpg-mint-${{ steps.pkg.outputs.version }}.tgz" \
             "oci://${REGISTRY}/${{ steps.pkg.outputs.owner }}/charts"
+
+      - name: Set up ORAS CLI
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+
+      - name: Push Artifact Hub repository metadata
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GITHUB_TOKEN}" | oras login "${REGISTRY}" \
+            -u "${GITHUB_ACTOR}" --password-stdin
+          (cd charts && oras push "${REGISTRY}/${{ steps.pkg.outputs.owner }}/charts/cnpg-mint:artifacthub.io" \
+            --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
+            artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml)
 
       - name: Attest Helm chart build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
