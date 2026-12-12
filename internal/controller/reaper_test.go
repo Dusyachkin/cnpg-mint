@@ -16,6 +16,8 @@ import (
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
 
+const testWorkerImage = "ghcr.io/dusyachkin/cnpg-mint-worker:test"
+
 func newMinimalCluster(namespace, name, runName string) *cnpgv1.Cluster {
 	return &cnpgv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{
@@ -47,7 +49,7 @@ func newMinimalJob(namespace, name, runName string) *batchv1.Job {
 					Containers: []corev1.Container{
 						{
 							Name:  "verify",
-							Image: "ghcr.io/dusyachkin/cnpg-mint-worker:test",
+							Image: testWorkerImage,
 						},
 					},
 				},

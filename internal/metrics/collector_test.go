@@ -15,9 +15,7 @@ import (
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 )
 
-func int64Ptr(v int64) *int64 {
-	return &v
-}
+const testMetricsNamespace = "quarantine"
 
 func newTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
@@ -37,15 +35,15 @@ func TestDrillCollector_CollectAndDeletion(t *testing.T) {
 	policyPassed := &v1alpha1.RecoveryPolicy{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "orders-db",
-			Namespace: "quarantine",
+			Namespace: testMetricsNamespace,
 		},
 		Status: v1alpha1.RecoveryPolicyStatus{
 			LastDrill: &v1alpha1.DrillSummary{
 				RunName:       "orders-db-1",
 				Passed:        true,
 				LastSuccessAt: &successTime,
-				RTOSeconds:    int64Ptr(120),
-				RPOSeconds:    int64Ptr(15),
+				RTOSeconds:    new(int64(120)),
+				RPOSeconds:    new(int64(15)),
 			},
 		},
 	}
@@ -53,14 +51,14 @@ func TestDrillCollector_CollectAndDeletion(t *testing.T) {
 	policyFailed := &v1alpha1.RecoveryPolicy{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "billing-db",
-			Namespace: "quarantine",
+			Namespace: testMetricsNamespace,
 		},
 		Status: v1alpha1.RecoveryPolicyStatus{
 			LastDrill: &v1alpha1.DrillSummary{
 				RunName:       "billing-db-2",
 				Passed:        false,
 				LastSuccessAt: &olderSuccessTime,
-				RTOSeconds:    int64Ptr(240),
+				RTOSeconds:    new(int64(240)),
 				// RPOSeconds nil intentionally (e.g., failed before RPO measurement)
 			},
 		},
@@ -69,7 +67,7 @@ func TestDrillCollector_CollectAndDeletion(t *testing.T) {
 	policyNoDrill := &v1alpha1.RecoveryPolicy{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "fresh-db",
-			Namespace: "quarantine",
+			Namespace: testMetricsNamespace,
 		},
 		Status: v1alpha1.RecoveryPolicyStatus{
 			LastDrill: nil,
