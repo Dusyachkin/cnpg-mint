@@ -5,6 +5,7 @@ type: application
 version: 0.1.2
 appVersion: "v0.1.2"
 kubeVersion: ">=1.28.0-0"
+icon: https://raw.githubusercontent.com/Dusyachkin/cnpg-mint/main/assets/icon.svg
 home: https://github.com/Dusyachkin/cnpg-mint
 sources:
   - https://github.com/Dusyachkin/cnpg-mint
