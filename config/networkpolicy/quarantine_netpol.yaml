@@ -1,0 +1,154 @@
+# Default deny all ingress and egress traffic in the quarantine namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cnpg-mint-default-deny
+  labels:
+    app.kubernetes.io/name: cnpg-mint
+    app.kubernetes.io/component: quarantine-security
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Allow required traffic for ephemeral quarantine CloudNativePG pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cnpg-mint-pg-policy
+  labels:
+    app.kubernetes.io/name: cnpg-mint
+    app.kubernetes.io/component: quarantine-security
+spec:
+  podSelector:
+    matchExpressions:
+      - key: cnpg.io/cluster
+        operator: Exists
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow CloudNativePG operator health/status probes on instance manager port 8000.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cloudnative-pg
+      ports:
+        - protocol: TCP
+          port: 8000
+    # Allow cnpg-mint verification Jobs to connect to PostgreSQL on port 5432.
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg-mint.io/role: verify
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress:
+    # Allow DNS resolution via CoreDNS in kube-system.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Uncomment and configure for your cluster environment:
+    # 1. Post-DNAT Kubernetes API server endpoint (required by CNPG instance manager):
+    # - to:
+    #     - ipBlock:
+    #         cidr: 198.51.100.10/32
+    #   ports:
+    #     - protocol: TCP
+    #       port: 6443
+    # 2. Read-only S3 / object storage endpoint (required for archive recovery):
+    # - to:
+    #     - ipBlock:
+    #         cidr: 203.0.113.20/32
+    #   ports:
+    #     - protocol: TCP
+    #       port: 443
+---
+# Restrict verification worker Jobs strictly to DNS and quarantine PostgreSQL pods.
+# No egress to S3 or kube-apiserver is permitted.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cnpg-mint-verify-job-policy
+  labels:
+    app.kubernetes.io/name: cnpg-mint
+    app.kubernetes.io/component: quarantine-security
+spec:
+  podSelector:
+    matchLabels:
+      cnpg-mint.io/role: verify
+  policyTypes:
+    - Egress
+  egress:
+    # Allow DNS resolution via CoreDNS in kube-system.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow connections strictly to quarantine CNPG PostgreSQL pods on port 5432.
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: cnpg.io/cluster
+                operator: Exists
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# Allow egress for the cnpg-mint controller-manager when deployed in the quarantine namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cnpg-mint-manager-policy
+  labels:
+    app.kubernetes.io/name: cnpg-mint
+    app.kubernetes.io/component: quarantine-security
+spec:
+  podSelector:
+    matchLabels:
+      control-plane: controller-manager
+  policyTypes:
+    - Egress
+  egress:
+    # Allow DNS resolution via CoreDNS in kube-system.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Uncomment and configure post-DNAT Kubernetes API server endpoint:
+    # - to:
+    #     - ipBlock:
+    #         cidr: 198.51.100.10/32
+    #   ports:
+    #     - protocol: TCP
+    #       port: 6443

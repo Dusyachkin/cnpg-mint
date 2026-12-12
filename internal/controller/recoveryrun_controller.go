@@ -1,0 +1,795 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+	"github.com/Dusyachkin/cnpg-mint/internal/cnpg"
+	"github.com/Dusyachkin/cnpg-mint/internal/metrics"
+	"github.com/Dusyachkin/cnpg-mint/internal/naming"
+	"github.com/Dusyachkin/cnpg-mint/internal/rpo"
+	"github.com/Dusyachkin/cnpg-mint/internal/worker"
+)
+
+const (
+	defaultWorkerImage  = "ghcr.io/dusyachkin/cnpg-mint-worker:latest"
+	maxStatusMsgBytes   = 3500
+	queuePollInterval   = 15 * time.Second
+	activePollInterval  = 10 * time.Second
+	cleanupPollInterval = 5 * time.Second
+	verifyContainerName = "verify"
+	postgresContainer   = "postgres"
+)
+
+// RecoveryRunReconciler reconciles a RecoveryRun object through its full DR drill lifecycle.
+type RecoveryRunReconciler struct {
+	client.Client
+	APIReader     client.Reader
+	KubeClient    kubernetes.Interface
+	Scheme        *runtime.Scheme
+	MaxConcurrent int
+	WorkerImage   string
+	Clock         func() time.Time
+}
+
+// +kubebuilder:rbac:groups=cnpg-mint.io,namespace=cnpg-mint-quarantine,resources=recoveryruns,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=cnpg-mint.io,namespace=cnpg-mint-quarantine,resources=recoveryruns/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=cnpg-mint.io,namespace=cnpg-mint-quarantine,resources=recoveryruns/finalizers,verbs=update
+// +kubebuilder:rbac:groups=postgresql.cnpg.io,namespace=cnpg-mint-quarantine,resources=clusters,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=batch,namespace=cnpg-mint-quarantine,resources=jobs,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",namespace=cnpg-mint-quarantine,resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",namespace=cnpg-mint-quarantine,resources=pods/log,verbs=get
+
+// Reconcile drives a RecoveryRun through Pending -> Queued -> Restoring -> Verifying -> CleaningUp -> Terminal.
+func (r *RecoveryRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var run v1alpha1.RecoveryRun
+	if err := r.Get(ctx, req.NamespacedName, &run); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	now := r.now().UTC()
+
+	// Terminal runs need no further work, except removing any lingering finalizer.
+	if run.Status.Phase.IsTerminal() {
+		if controllerutil.ContainsFinalizer(&run, naming.FinalizerName) {
+			controllerutil.RemoveFinalizer(&run, naming.FinalizerName)
+			if err := r.Update(ctx, &run); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{}, nil
+	}
+
+	// Handle deletion of an active RecoveryRun by driving it through CleaningUp before removing the finalizer.
+	if !run.DeletionTimestamp.IsZero() {
+		if !controllerutil.ContainsFinalizer(&run, naming.FinalizerName) {
+			return ctrl.Result{}, nil
+		}
+		if run.Status.Phase != v1alpha1.RecoveryRunPhaseCleaningUp {
+			return r.transitionToCleaningUp(ctx, &run, v1alpha1.RecoveryRunPhaseFailed, "RecoveryRun deleted before completion", now)
+		}
+		return r.reconcileCleaningUp(ctx, &run, now)
+	}
+
+	switch run.Status.Phase {
+	case "", v1alpha1.RecoveryRunPhasePending:
+		return r.reconcilePending(ctx, &run, now)
+	case v1alpha1.RecoveryRunPhaseQueued:
+		return r.reconcileQueued(ctx, &run, now)
+	case v1alpha1.RecoveryRunPhaseRestoring:
+		return r.reconcileRestoring(ctx, &run, now)
+	case v1alpha1.RecoveryRunPhaseVerifying:
+		return r.reconcileVerifying(ctx, &run, now)
+	case v1alpha1.RecoveryRunPhaseCleaningUp:
+		return r.reconcileCleaningUp(ctx, &run, now)
+	default:
+		return r.transitionToCleaningUp(ctx, &run, v1alpha1.RecoveryRunPhaseFailed,
+			fmt.Sprintf("Unknown RecoveryRun phase %q", run.Status.Phase), now)
+	}
+}
+
+func (r *RecoveryRunReconciler) reconcilePending(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	now time.Time,
+) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	var policy v1alpha1.RecoveryPolicy
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
+		if apierrors.IsNotFound(err) {
+			run.Status.ObservedGeneration = run.Generation
+			run.Status.Phase = v1alpha1.RecoveryRunPhaseFailed
+			run.Status.CompletedAt = &metav1.Time{Time: now}
+			run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+			run.Status.Message = fmt.Sprintf("RecoveryPolicy %q not found", run.Spec.PolicyRef.Name)
+			if err := r.Status().Update(ctx, run); err != nil {
+				return ctrl.Result{}, err
+			}
+			metrics.RecordRunResult(run.Spec.PolicyRef.Name, string(v1alpha1.RecoveryRunPhaseFailed), "failed")
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	if !controllerutil.ContainsFinalizer(run, naming.FinalizerName) {
+		controllerutil.AddFinalizer(run, naming.FinalizerName)
+		if err := r.Update(ctx, run); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	concGroup := policy.Spec.ConcurrencyGroup
+	if concGroup == "" {
+		concGroup = "default"
+	}
+
+	run.Status.ObservedGeneration = run.Generation
+	run.Status.Phase = v1alpha1.RecoveryRunPhaseQueued
+	run.Status.QueuedAt = &metav1.Time{Time: now}
+	run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+	run.Status.ConcurrencyGroup = concGroup
+	run.Status.ClusterName = naming.ClusterName(policy.Name, run.Name)
+	run.Status.Message = "Queued waiting for execution slot"
+
+	if err := r.Status().Update(ctx, run); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	log.Info("Queued RecoveryRun", "run", run.Name, "policy", policy.Name, "cluster", run.Status.ClusterName)
+	return ctrl.Result{RequeueAfter: time.Second}, nil
+}
+
+func (r *RecoveryRunReconciler) reconcileQueued(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	now time.Time,
+) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	var policy v1alpha1.RecoveryPolicy
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed,
+				fmt.Sprintf("RecoveryPolicy %q not found", run.Spec.PolicyRef.Name), now)
+		}
+		return ctrl.Result{}, err
+	}
+
+	queuedAt := run.CreationTimestamp.UTC()
+	if run.Status.QueuedAt != nil && !run.Status.QueuedAt.IsZero() {
+		queuedAt = run.Status.QueuedAt.UTC()
+	}
+	queueTimeout := policy.Spec.Timeouts.GetQueueTimeout()
+	if now.Sub(queuedAt) > queueTimeout {
+		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed, "Queue timeout exceeded", now)
+	}
+
+	// Use uncached APIReader to avoid race conditions when counting executing slots.
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	var runList v1alpha1.RecoveryRunList
+	if err := reader.List(ctx, &runList, client.InNamespace(run.Namespace)); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	executing := 0
+	var queued []v1alpha1.RecoveryRun
+	for i := range runList.Items {
+		item := runList.Items[i]
+		if item.Status.Phase.IsExecuting() {
+			executing++
+			continue
+		}
+		if item.Status.Phase == v1alpha1.RecoveryRunPhaseQueued && item.DeletionTimestamp.IsZero() {
+			queued = append(queued, item)
+		}
+	}
+
+	if executing >= r.maxConcurrent() {
+		return ctrl.Result{RequeueAfter: queuePollInterval}, nil
+	}
+
+	sortQueuedRuns(queued)
+	if len(queued) == 0 || queued[0].Name != run.Name {
+		return ctrl.Result{RequeueAfter: queuePollInterval}, nil
+	}
+
+	clusterName := run.Status.ClusterName
+	if clusterName == "" {
+		clusterName = naming.ClusterName(policy.Name, run.Name)
+	}
+
+	cluster, err := cnpg.BuildQuarantineCluster(&policy, run, clusterName)
+	if err != nil {
+		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed,
+			fmt.Sprintf("Failed to build quarantine Cluster: %v", err), now)
+	}
+	if err := ctrl.SetControllerReference(run, cluster, r.Scheme); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.Create(ctx, cluster); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			log.Error(err, "Failed to create quarantine Cluster", "cluster", clusterName)
+			return ctrl.Result{}, err
+		}
+	} else {
+		log.Info("Created quarantine Cluster", "cluster", clusterName, "run", run.Name)
+	}
+
+	run.Status.ObservedGeneration = run.Generation
+	run.Status.ClusterName = clusterName
+	run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+	run.Status.RecoveryStartedAt = &metav1.Time{Time: now}
+	run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+	run.Status.Message = fmt.Sprintf("Restoring quarantine Cluster %s", clusterName)
+
+	if err := r.Status().Update(ctx, run); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	return ctrl.Result{RequeueAfter: activePollInterval}, nil
+}
+
+func (r *RecoveryRunReconciler) reconcileRestoring(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	now time.Time,
+) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	var policy v1alpha1.RecoveryPolicy
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed,
+				fmt.Sprintf("RecoveryPolicy %q not found during recovery", run.Spec.PolicyRef.Name), now)
+		}
+		return ctrl.Result{}, err
+	}
+
+	recoveryStart := recoveryStartTime(run)
+	if now.Sub(recoveryStart) > policy.Spec.Timeouts.GetRecoveryTimeout() {
+		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed, "Recovery timeout exceeded", now)
+	}
+	if now.Sub(recoveryStart) > policy.Spec.Timeouts.GetTotalTimeout() {
+		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed, "Total timeout exceeded", now)
+	}
+
+	var cluster cnpgv1.Cluster
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.ClusterName}, &cluster); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{RequeueAfter: cleanupPollInterval}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	if cluster.Status.Phase != cnpgv1.PhaseHealthy {
+		return ctrl.Result{RequeueAfter: activePollInterval}, nil
+	}
+
+	rtoSeconds := max(int64(0), int64(now.Sub(recoveryStart).Seconds()))
+	rpoSeconds := r.readRPOSeconds(ctx, run.Namespace, run.Status.ClusterName, now)
+
+	run.Status.RecoveryCompletedAt = &metav1.Time{Time: now}
+	run.Status.Drill = &v1alpha1.DrillStatus{
+		RTOSeconds: ptr.To(rtoSeconds),
+		RPOSeconds: rpoSeconds,
+	}
+
+	if !policy.Spec.Verify.IsEnabled() {
+		passed, msg := checkThresholds(policy.Spec.Verify, rtoSeconds, rpoSeconds)
+		if passed {
+			msg = "Recovery succeeded (verification disabled)"
+		}
+		msg = truncateUTF8(msg, maxStatusMsgBytes)
+		run.Status.Drill.Passed = passed
+		run.Status.Drill.Message = msg
+
+		terminalPhase := v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		if !passed {
+			terminalPhase = v1alpha1.RecoveryRunPhaseFailed
+		}
+		return r.transitionToCleaningUp(ctx, run, terminalPhase, msg, now)
+	}
+
+	jobName := naming.VerifyJobName(run.Status.ClusterName)
+	job, err := cnpg.BuildVerifyJob(&policy, run, run.Status.ClusterName, jobName, r.workerImage())
+	if err != nil {
+		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed,
+			fmt.Sprintf("Failed to build verify Job: %v", err), now)
+	}
+	if err := ctrl.SetControllerReference(run, job, r.Scheme); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.Create(ctx, job); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			log.Error(err, "Failed to create verify Job", "job", jobName)
+			return ctrl.Result{}, err
+		}
+	} else {
+		log.Info("Created verify Job", "job", jobName, "run", run.Name)
+	}
+
+	run.Status.ObservedGeneration = run.Generation
+	run.Status.Phase = v1alpha1.RecoveryRunPhaseVerifying
+	run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+	run.Status.Message = fmt.Sprintf("Running verification Job %s", jobName)
+
+	if err := r.Status().Update(ctx, run); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	return ctrl.Result{RequeueAfter: activePollInterval}, nil
+}
+
+func (r *RecoveryRunReconciler) reconcileVerifying(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	now time.Time,
+) (ctrl.Result, error) {
+	var policy v1alpha1.RecoveryPolicy
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed,
+				fmt.Sprintf("RecoveryPolicy %q not found during verification", run.Spec.PolicyRef.Name), now)
+		}
+		return ctrl.Result{}, err
+	}
+
+	verifyStart := phaseStartTime(run)
+	if now.Sub(verifyStart) > policy.Spec.Timeouts.GetVerifyTimeout() {
+		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed, "Verification timeout exceeded", now)
+	}
+	recoveryStart := recoveryStartTime(run)
+	if now.Sub(recoveryStart) > policy.Spec.Timeouts.GetTotalTimeout() {
+		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed, "Total timeout exceeded", now)
+	}
+
+	jobName := naming.VerifyJobName(run.Status.ClusterName)
+	var job batchv1.Job
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: jobName}, &job); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{RequeueAfter: cleanupPollInterval}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	jobComplete, jobFailed := jobCompletionState(&job)
+	if !jobComplete && !jobFailed {
+		return ctrl.Result{RequeueAfter: activePollInterval}, nil
+	}
+
+	workerRes := r.readVerifyWorkerResult(ctx, run.Namespace, jobName, run.Name, jobComplete)
+	if jobFailed {
+		workerRes.Passed = false
+	}
+
+	if run.Status.Drill == nil {
+		run.Status.Drill = &v1alpha1.DrillStatus{}
+	}
+	run.Status.Drill.AmcheckPassed = ptr.To(workerRes.AmcheckPassed)
+	run.Status.Drill.AssertionsPassed = ptr.To(workerRes.AssertionsPassed)
+
+	var rtoSec int64
+	if run.Status.Drill.RTOSeconds != nil {
+		rtoSec = *run.Status.Drill.RTOSeconds
+	}
+	threshPassed, threshMsg := checkThresholds(policy.Spec.Verify, rtoSec, run.Status.Drill.RPOSeconds)
+
+	overallPassed := workerRes.Passed && threshPassed
+	var msg string
+	if overallPassed {
+		msg = workerRes.Message
+		if msg == "" {
+			msg = "Verification passed"
+		}
+	} else {
+		var parts []string
+		if !workerRes.Passed && workerRes.Message != "" {
+			parts = append(parts, workerRes.Message)
+		}
+		if !threshPassed && threshMsg != "" {
+			parts = append(parts, threshMsg)
+		}
+		if len(parts) == 0 {
+			msg = "Verification failed"
+		} else {
+			msg = strings.Join(parts, "; ")
+		}
+	}
+	msg = truncateUTF8(msg, maxStatusMsgBytes)
+
+	run.Status.Drill.Passed = overallPassed
+	run.Status.Drill.Message = msg
+
+	terminalPhase := v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+	if !overallPassed {
+		terminalPhase = v1alpha1.RecoveryRunPhaseFailed
+	}
+	return r.transitionToCleaningUp(ctx, run, terminalPhase, msg, now)
+}
+
+func (r *RecoveryRunReconciler) reconcileCleaningUp(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	now time.Time,
+) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	jobGone := true
+	clusterGone := true
+
+	if run.Status.ClusterName != "" {
+		jobName := naming.VerifyJobName(run.Status.ClusterName)
+		var job batchv1.Job
+		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: jobName}, &job); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, err
+			}
+		} else {
+			jobGone = false
+			if job.DeletionTimestamp.IsZero() {
+				if err := r.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
+					return ctrl.Result{}, err
+				}
+				log.Info("Deleted verify Job", "job", jobName, "run", run.Name)
+			}
+		}
+
+		var cluster cnpgv1.Cluster
+		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.ClusterName}, &cluster); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, err
+			}
+		} else {
+			clusterGone = false
+			if cluster.DeletionTimestamp.IsZero() {
+				if err := r.Delete(ctx, &cluster); err != nil && !apierrors.IsNotFound(err) {
+					return ctrl.Result{}, err
+				}
+				log.Info("Deleted quarantine Cluster", "cluster", run.Status.ClusterName, "run", run.Name)
+			}
+		}
+	}
+
+	if !jobGone || !clusterGone {
+		return ctrl.Result{RequeueAfter: cleanupPollInterval}, nil
+	}
+
+	terminalPhase := run.Status.TerminalPhase
+	if !terminalPhase.IsTerminal() {
+		terminalPhase = v1alpha1.RecoveryRunPhaseFailed
+	}
+
+	run.Status.ObservedGeneration = run.Generation
+	run.Status.Phase = terminalPhase
+	run.Status.CompletedAt = &metav1.Time{Time: now}
+	run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+	if run.Status.Drill != nil && terminalPhase == v1alpha1.RecoveryRunPhaseFailed {
+		run.Status.Drill.Passed = false
+	}
+
+	if err := r.Status().Update(ctx, run); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	resultLabel := "failed"
+	if terminalPhase == v1alpha1.RecoveryRunPhaseDrillOnlySucceeded {
+		resultLabel = "succeeded"
+	}
+	metrics.RecordRunResult(run.Spec.PolicyRef.Name, string(terminalPhase), resultLabel)
+
+	if controllerutil.ContainsFinalizer(run, naming.FinalizerName) {
+		controllerutil.RemoveFinalizer(run, naming.FinalizerName)
+		if err := r.Update(ctx, run); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	log.Info("Completed RecoveryRun", "run", run.Name, "policy", run.Spec.PolicyRef.Name, "phase", terminalPhase)
+	return ctrl.Result{}, nil
+}
+
+func (r *RecoveryRunReconciler) transitionToCleaningUp(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	terminalPhase v1alpha1.RecoveryRunPhase,
+	message string,
+	now time.Time,
+) (ctrl.Result, error) {
+	run.Status.ObservedGeneration = run.Generation
+	run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
+	run.Status.TerminalPhase = terminalPhase
+	run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+	run.Status.Message = truncateUTF8(message, maxStatusMsgBytes)
+
+	if err := r.Status().Update(ctx, run); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: time.Second}, nil
+}
+
+func (r *RecoveryRunReconciler) readRPOSeconds(
+	ctx context.Context,
+	namespace, clusterName string,
+	now time.Time,
+) *int64 {
+	if r.KubeClient == nil || clusterName == "" {
+		return nil
+	}
+	log := logf.FromContext(ctx)
+
+	// 1. Check primary pod logs first.
+	if ts, found := r.parsePodRecoveryTimestamp(ctx, namespace, naming.PrimaryPodName(clusterName), postgresContainer); found {
+		rpoSec := max(int64(0), int64(now.Sub(ts).Seconds()))
+		return &rpoSec
+	}
+
+	// 2. Check CNPG bootstrap full-recovery job pod logs (where archive recovery runs in CNPG).
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{
+		"cnpg.io/cluster": clusterName,
+		"cnpg.io/jobRole": "full-recovery",
+	}); err != nil {
+		log.Info("Could not list full-recovery pods for RPO calculation", "cluster", clusterName, "error", err.Error())
+		return nil
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if ts, found := r.parsePodRecoveryTimestamp(ctx, namespace, pod.Name, "full-recovery"); found {
+			rpoSec := max(int64(0), int64(now.Sub(ts).Seconds()))
+			return &rpoSec
+		}
+	}
+	return nil
+}
+
+func (r *RecoveryRunReconciler) parsePodRecoveryTimestamp(
+	ctx context.Context,
+	namespace, podName, containerName string,
+) (time.Time, bool) {
+	log := logf.FromContext(ctx)
+	stream, err := r.KubeClient.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{
+		Container: containerName,
+	}).Stream(ctx)
+	if err != nil {
+		log.Info("Could not stream Pod logs for RPO calculation", "pod", podName, "container", containerName, "error", err.Error())
+		return time.Time{}, false
+	}
+	defer func() {
+		_ = stream.Close()
+	}()
+
+	lastTxTS, found, err := rpo.ParseRecoveryTimestamp(stream)
+	if err != nil {
+		log.Info("Could not parse Pod logs for RPO calculation", "pod", podName, "container", containerName, "error", err.Error())
+		return time.Time{}, false
+	}
+	return lastTxTS, found
+}
+
+func (r *RecoveryRunReconciler) readVerifyWorkerResult(
+	ctx context.Context,
+	namespace, jobName, runName string,
+	jobComplete bool,
+) worker.Result {
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"job-name": jobName}); err == nil && len(pods.Items) == 0 {
+		_ = r.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{
+			naming.LabelRun: runName,
+			cnpg.LabelRole:  "verify",
+		})
+	}
+
+	var termMsg string
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.State.Terminated == nil || cs.State.Terminated.Message == "" {
+				continue
+			}
+			if cs.Name == verifyContainerName {
+				termMsg = cs.State.Terminated.Message
+				break
+			}
+			if termMsg == "" {
+				termMsg = cs.State.Terminated.Message
+			}
+		}
+		if termMsg != "" {
+			break
+		}
+	}
+
+	if termMsg != "" {
+		var res worker.Result
+		if err := json.Unmarshal([]byte(termMsg), &res); err == nil {
+			return res
+		}
+	}
+
+	if jobComplete {
+		return worker.Result{
+			Passed:           true,
+			AmcheckPassed:    true,
+			AssertionsPassed: true,
+			Message:          "Verification Job completed",
+		}
+	}
+	return worker.Result{
+		Passed:  false,
+		Message: "Verification Job failed without structured termination result",
+	}
+}
+
+func (r *RecoveryRunReconciler) now() time.Time {
+	if r.Clock != nil {
+		return r.Clock()
+	}
+	return time.Now()
+}
+
+func (r *RecoveryRunReconciler) maxConcurrent() int {
+	if r.MaxConcurrent <= 0 {
+		return 1
+	}
+	return r.MaxConcurrent
+}
+
+func (r *RecoveryRunReconciler) workerImage() string {
+	if r.WorkerImage == "" {
+		return defaultWorkerImage
+	}
+	return r.WorkerImage
+}
+
+func checkThresholds(verify v1alpha1.VerifySpec, rtoSeconds int64, rpoSeconds *int64) (bool, string) {
+	var violations []string
+	if verify.RTOThreshold != nil && verify.RTOThreshold.Duration > 0 {
+		if time.Duration(rtoSeconds)*time.Second > verify.RTOThreshold.Duration {
+			violations = append(violations, fmt.Sprintf("RTO %ds exceeded threshold %s", rtoSeconds, verify.RTOThreshold.Duration))
+		}
+	}
+	if verify.RPOThreshold != nil && verify.RPOThreshold.Duration > 0 && rpoSeconds != nil {
+		if time.Duration(*rpoSeconds)*time.Second > verify.RPOThreshold.Duration {
+			violations = append(violations, fmt.Sprintf("RPO %ds exceeded threshold %s", *rpoSeconds, verify.RPOThreshold.Duration))
+		}
+	}
+	if len(violations) > 0 {
+		return false, strings.Join(violations, "; ")
+	}
+	return true, ""
+}
+
+func jobCompletionState(job *batchv1.Job) (complete bool, failed bool) {
+	for _, cond := range job.Status.Conditions {
+		if cond.Type == batchv1.JobComplete && cond.Status == corev1.ConditionTrue {
+			complete = true
+		}
+		if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
+			failed = true
+		}
+	}
+	if job.Status.Succeeded > 0 {
+		complete = true
+	}
+	if job.Status.Failed > 0 {
+		failed = true
+	}
+	return complete, failed
+}
+
+func sortQueuedRuns(runs []v1alpha1.RecoveryRun) {
+	sort.Slice(runs, func(i, j int) bool {
+		qi := queuedTime(&runs[i])
+		qj := queuedTime(&runs[j])
+		if !qi.Equal(qj) {
+			return qi.Before(qj)
+		}
+		if !runs[i].CreationTimestamp.Equal(&runs[j].CreationTimestamp) {
+			return runs[i].CreationTimestamp.Before(&runs[j].CreationTimestamp)
+		}
+		return runs[i].Name < runs[j].Name
+	})
+}
+
+func queuedTime(run *v1alpha1.RecoveryRun) time.Time {
+	if run.Status.QueuedAt != nil && !run.Status.QueuedAt.IsZero() {
+		return run.Status.QueuedAt.UTC()
+	}
+	return run.CreationTimestamp.UTC()
+}
+
+func recoveryStartTime(run *v1alpha1.RecoveryRun) time.Time {
+	if run.Status.RecoveryStartedAt != nil && !run.Status.RecoveryStartedAt.IsZero() {
+		return run.Status.RecoveryStartedAt.UTC()
+	}
+	return phaseStartTime(run)
+}
+
+func phaseStartTime(run *v1alpha1.RecoveryRun) time.Time {
+	if run.Status.PhaseStartedAt != nil && !run.Status.PhaseStartedAt.IsZero() {
+		return run.Status.PhaseStartedAt.UTC()
+	}
+	return run.CreationTimestamp.UTC()
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		return s[:maxBytes]
+	}
+	limit := maxBytes - 3
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + "..."
+}
+
+func (r *RecoveryRunReconciler) enqueueQueuedOnTerminal(ctx context.Context, obj client.Object) []reconcile.Request {
+	run, ok := obj.(*v1alpha1.RecoveryRun)
+	if !ok || !run.Status.Phase.IsTerminal() {
+		return nil
+	}
+
+	var list v1alpha1.RecoveryRunList
+	if err := r.List(ctx, &list, client.InNamespace(run.Namespace)); err != nil {
+		return nil
+	}
+
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.Status.Phase == v1alpha1.RecoveryRunPhaseQueued {
+			reqs = append(reqs, reconcile.Request{
+				NamespacedName: types.NamespacedName{
+					Namespace: item.Namespace,
+					Name:      item.Name,
+				},
+			})
+		}
+	}
+	return reqs
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func (r *RecoveryRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&v1alpha1.RecoveryRun{}).
+		Owns(&cnpgv1.Cluster{}).
+		Owns(&batchv1.Job{}).
+		Watches(&v1alpha1.RecoveryRun{}, handler.EnqueueRequestsFromMapFunc(r.enqueueQueuedOnTerminal)).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
+		Named("recoveryrun").
+		Complete(r)
+}

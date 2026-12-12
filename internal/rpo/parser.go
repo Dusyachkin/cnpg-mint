@@ -1,0 +1,131 @@
+package rpo
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	initialScannerBufSize = 64 * 1024
+	maxScannerBufSize     = 1024 * 1024 // 1 MiB
+)
+
+var (
+	// Primary pattern emitted by PostgreSQL xlogrecovery.c at the end of archive recovery.
+	lastTxRe = regexp.MustCompile(`last completed transaction was at log time\s+([^\r\n]+)`)
+
+	// Fallback pattern emitted by PostgreSQL xlogrecovery.c during PITR.
+	recoveryStoppingRe = regexp.MustCompile(`recovery stopping\b.*\btime\s+([^\r\n]+)`)
+
+	pgTimestampLayouts = []string{
+		"2006-01-02 15:04:05.999999-07",
+		"2006-01-02 15:04:05-07",
+		"2006-01-02 15:04:05.999999-07:00",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05.999999-0700",
+		"2006-01-02 15:04:05-0700",
+		"2006-01-02 15:04:05.999999 MST",
+		"2006-01-02 15:04:05 MST",
+		time.RFC3339Nano,
+		time.RFC3339,
+	}
+)
+
+type cnpgLogEntry struct {
+	Msg    string `json:"msg"`
+	Record *struct {
+		Message string `json:"message"`
+	} `json:"record"`
+}
+
+// ParseRecoveryTimestamp parses CNPG postgres container logs (JSON lines with
+// record.message, falling back to raw text lines) to extract the last recovered
+// transaction timestamp.
+//
+// It prefers PostgreSQL's "last completed transaction was at log time <TS>"
+// message and falls back to PITR "recovery stopping ... time <TS>" messages.
+// When multiple matching lines exist, the latest (last in stream) timestamp is
+// returned. If no matching lines are found (e.g. a quiet database with no
+// transactions after the base backup), it returns (time.Time{}, false, nil).
+func ParseRecoveryTimestamp(logs io.Reader) (time.Time, bool, error) {
+	if logs == nil {
+		return time.Time{}, false, nil
+	}
+
+	scanner := bufio.NewScanner(logs)
+	scanner.Buffer(make([]byte, initialScannerBufSize), maxScannerBufSize)
+
+	var (
+		primaryTS     time.Time
+		primaryFound  bool
+		fallbackTS    time.Time
+		fallbackFound bool
+	)
+
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+
+		msg := extractMessage(line)
+		if msg == "" {
+			continue
+		}
+
+		if m := lastTxRe.FindStringSubmatch(msg); len(m) == 2 {
+			if ts, ok := parsePGTimestamp(m[1]); ok {
+				primaryTS = ts
+				primaryFound = true
+				continue
+			}
+		}
+
+		if m := recoveryStoppingRe.FindStringSubmatch(msg); len(m) == 2 {
+			if ts, ok := parsePGTimestamp(m[1]); ok {
+				fallbackTS = ts
+				fallbackFound = true
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return time.Time{}, false, err
+	}
+
+	if primaryFound {
+		return primaryTS, true, nil
+	}
+	if fallbackFound {
+		return fallbackTS, true, nil
+	}
+	return time.Time{}, false, nil
+}
+
+func extractMessage(line []byte) string {
+	var entry cnpgLogEntry
+	if err := json.Unmarshal(line, &entry); err == nil {
+		if entry.Record != nil && entry.Record.Message != "" {
+			return entry.Record.Message
+		}
+		if entry.Msg != "" {
+			return entry.Msg
+		}
+		return ""
+	}
+	return string(line)
+}
+
+func parsePGTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	for _, layout := range pgTimestampLayouts {
+		if ts, err := time.Parse(layout, s); err == nil {
+			return ts.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}

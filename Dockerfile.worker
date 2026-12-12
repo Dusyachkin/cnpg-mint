@@ -1,0 +1,44 @@
+# Build the cnpg-mint-worker binary
+FROM --platform=${BUILDPLATFORM} golang:1.26-bookworm AS builder
+ARG TARGETOS
+ARG TARGETARCH
+
+WORKDIR /workspace
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
+    go build -trimpath -ldflags="-s -w" -o /out/cnpg-mint-worker ./cmd/worker
+
+# Minimal Debian runtime with PostgreSQL 18 client tools (pg_amcheck, psql)
+FROM debian:bookworm-slim
+
+LABEL org.opencontainers.image.source="https://github.com/Dusyachkin/cnpg-mint" \
+      org.opencontainers.image.description="Verification worker image for cnpg-mint (psql and pg_amcheck)" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl gnupg; \
+    install -d /usr/share/postgresql-common/pgdg; \
+    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+      | gpg --dearmor -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg; \
+    echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+      > /etc/apt/sources.list.d/pgdg.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends postgresql-client-18; \
+    apt-get purge -y --auto-remove curl gnupg; \
+    rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 65532 --system nonroot \
+    && useradd --uid 65532 --gid 65532 --system --home-dir /nonexistent --shell /usr/sbin/nologin nonroot
+
+ENV PATH="/usr/lib/postgresql/18/bin:${PATH}"
+
+COPY --from=builder /out/cnpg-mint-worker /usr/local/bin/cnpg-mint-worker
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/cnpg-mint-worker"]

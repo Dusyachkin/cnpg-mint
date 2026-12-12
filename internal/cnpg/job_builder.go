@@ -1,0 +1,223 @@
+package cnpg
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+
+	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+
+	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+)
+
+const (
+	// VerifyConfigEnv is the environment variable carrying the JSON-encoded VerifyJobConfig.
+	VerifyConfigEnv = "MINT_VERIFY_CONFIG"
+	// TerminationLogPath is the container path where the verify worker writes its structured result.
+	TerminationLogPath = "/dev/termination-log"
+
+	defaultStatementTimeout = "30s"
+	verifyWorkerUID         = int64(65532)
+	verifyRoleLabelValue    = "verify"
+	verifyContainerName     = "verify"
+	tmpVolumeName           = "tmp"
+	pgCAVolumeName          = "pg-ca"
+)
+
+// VerifyJobConfig is the JSON contract passed to cmd/worker via MINT_VERIFY_CONFIG.
+type VerifyJobConfig struct {
+	Amcheck          AmcheckConfig           `json:"amcheck"`
+	Assertions       []v1alpha1.SQLAssertion `json:"assertions,omitempty"`
+	StatementTimeout string                  `json:"statementTimeout"`
+}
+
+// AmcheckConfig configures pg_amcheck execution in the verify worker.
+type AmcheckConfig struct {
+	Mode             v1alpha1.AmcheckMode `json:"mode"`
+	Jobs             int32                `json:"jobs"`
+	ExcludeDatabases []string             `json:"excludeDatabases,omitempty"`
+}
+
+// BuildVerifyJob constructs a PSS-restricted batch/v1 Job that runs DR verification
+// checks (pg_amcheck and read-only SQL assertions) against the quarantine Cluster.
+func BuildVerifyJob(
+	policy *v1alpha1.RecoveryPolicy,
+	run *v1alpha1.RecoveryRun,
+	clusterName, jobName, workerImage string,
+) (*batchv1.Job, error) {
+	if policy == nil {
+		return nil, fmt.Errorf("policy must not be nil")
+	}
+	if run == nil {
+		return nil, fmt.Errorf("run must not be nil")
+	}
+	if clusterName == "" {
+		return nil, fmt.Errorf("clusterName must not be empty")
+	}
+	if jobName == "" {
+		return nil, fmt.Errorf("jobName must not be empty")
+	}
+	if workerImage == "" {
+		return nil, fmt.Errorf("workerImage must not be empty")
+	}
+
+	cfg := VerifyJobConfig{
+		Amcheck: AmcheckConfig{
+			Mode:             policy.Spec.Verify.GetAmcheckMode(),
+			Jobs:             policy.Spec.Verify.GetAmcheckJobs(),
+			ExcludeDatabases: slices.Clone(policy.Spec.Verify.Amcheck.ExcludeDatabases),
+		},
+		Assertions:       slices.Clone(policy.Spec.Verify.Assertions),
+		StatementTimeout: defaultStatementTimeout,
+	}
+
+	cfgJSON, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("marshal verify job config: %w", err)
+	}
+
+	superuserSecretName := clusterName + cnpgv1.SuperUserSecretSuffix
+	caSecretName := clusterName + cnpgv1.DefaultServerCaSecretSuffix
+
+	jobLabels := map[string]string{
+		LabelPolicy: policy.Name,
+		LabelRun:    run.Name,
+		LabelRole:   verifyRoleLabelValue,
+	}
+	podLabels := map[string]string{
+		LabelPolicy: policy.Name,
+		LabelRun:    run.Name,
+		LabelRole:   verifyRoleLabelValue,
+	}
+
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      jobName,
+			Namespace: run.Namespace,
+			Labels:    jobLabels,
+		},
+		Spec: batchv1.JobSpec{
+			BackoffLimit: ptr.To(int32(0)),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: podLabels,
+				},
+				Spec: corev1.PodSpec{
+					RestartPolicy:                corev1.RestartPolicyNever,
+					AutomountServiceAccountToken: ptr.To(false),
+					SecurityContext: &corev1.PodSecurityContext{
+						RunAsNonRoot: ptr.To(true),
+						RunAsUser:    ptr.To(verifyWorkerUID),
+						RunAsGroup:   ptr.To(verifyWorkerUID),
+						FSGroup:      ptr.To(verifyWorkerUID),
+						SeccompProfile: &corev1.SeccompProfile{
+							Type: corev1.SeccompProfileTypeRuntimeDefault,
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name:  verifyContainerName,
+							Image: workerImage,
+							SecurityContext: &corev1.SecurityContext{
+								AllowPrivilegeEscalation: ptr.To(false),
+								ReadOnlyRootFilesystem:   ptr.To(true),
+								Capabilities: &corev1.Capabilities{
+									Drop: []corev1.Capability{"ALL"},
+								},
+							},
+							Env: []corev1.EnvVar{
+								{
+									Name:  "HOME",
+									Value: "/tmp",
+								},
+								{
+									Name:  "PGHOST",
+									Value: clusterName + cnpgv1.ServiceReadWriteSuffix,
+								},
+								{
+									Name:  "PGPORT",
+									Value: "5432",
+								},
+								{
+									Name: "PGUSER",
+									ValueFrom: &corev1.EnvVarSource{
+										SecretKeyRef: &corev1.SecretKeySelector{
+											LocalObjectReference: corev1.LocalObjectReference{
+												Name: superuserSecretName,
+											},
+											Key: "username",
+										},
+									},
+								},
+								{
+									Name: "PGPASSWORD",
+									ValueFrom: &corev1.EnvVarSource{
+										SecretKeyRef: &corev1.SecretKeySelector{
+											LocalObjectReference: corev1.LocalObjectReference{
+												Name: superuserSecretName,
+											},
+											Key: "password",
+										},
+									},
+								},
+								{
+									Name:  "PGSSLMODE",
+									Value: "verify-ca",
+								},
+								{
+									Name:  "PGSSLROOTCERT",
+									Value: "/certs/ca.crt",
+								},
+								{
+									Name:  VerifyConfigEnv,
+									Value: string(cfgJSON),
+								},
+							},
+							VolumeMounts: []corev1.VolumeMount{
+								{
+									Name:      tmpVolumeName,
+									MountPath: "/tmp",
+								},
+								{
+									Name:      pgCAVolumeName,
+									MountPath: "/certs",
+									ReadOnly:  true,
+								},
+							},
+							TerminationMessagePath:   TerminationLogPath,
+							TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+						},
+					},
+					Volumes: []corev1.Volume{
+						{
+							Name: tmpVolumeName,
+							VolumeSource: corev1.VolumeSource{
+								EmptyDir: &corev1.EmptyDirVolumeSource{},
+							},
+						},
+						{
+							Name: pgCAVolumeName,
+							VolumeSource: corev1.VolumeSource{
+								Secret: &corev1.SecretVolumeSource{
+									SecretName: caSecretName,
+									Items: []corev1.KeyToPath{
+										{
+											Key:  "ca.crt",
+											Path: "ca.crt",
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	return job, nil
+}

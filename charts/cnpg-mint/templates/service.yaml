@@ -1,0 +1,22 @@
+{{- if .Values.metrics.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "cnpg-mint.fullname" . }}-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cnpg-mint.labels" . | nindent 4 }}
+  {{- with .Values.metrics.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.metrics.service.type }}
+  ports:
+    - name: {{ include "cnpg-mint.metricsPortName" . }}
+      port: {{ include "cnpg-mint.metricsPort" . }}
+      protocol: TCP
+      targetPort: {{ include "cnpg-mint.metricsPortName" . }}
+  selector:
+    {{- include "cnpg-mint.selectorLabels" . | nindent 4 }}
+{{- end }}

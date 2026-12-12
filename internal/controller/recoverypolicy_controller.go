@@ -1,0 +1,386 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/robfig/cron/v3"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+	"github.com/Dusyachkin/cnpg-mint/internal/naming"
+)
+
+const (
+	conditionScheduleValid = "ScheduleValid"
+	maxScheduleSkipSteps   = 10000
+)
+
+var cronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
+
+// RecoveryPolicyReconciler reconciles a RecoveryPolicy object.
+type RecoveryPolicyReconciler struct {
+	client.Client
+	Scheme *runtime.Scheme
+	Clock  func() time.Time
+}
+
+// +kubebuilder:rbac:groups=cnpg-mint.io,namespace=cnpg-mint-quarantine,resources=recoverypolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=cnpg-mint.io,namespace=cnpg-mint-quarantine,resources=recoverypolicies/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=cnpg-mint.io,namespace=cnpg-mint-quarantine,resources=recoveryruns,verbs=get;list;watch;create;delete
+
+// Reconcile reconciles a RecoveryPolicy resource: validates its cron schedule,
+// synchronizes Status.LastDrill from completed RecoveryRuns, prunes old history,
+// and schedules new RecoveryRuns when due.
+func (r *RecoveryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	var policy v1alpha1.RecoveryPolicy
+	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	if !policy.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
+	now := r.now().UTC()
+	originalStatus := policy.Status.DeepCopy()
+	policy.Status.ObservedGeneration = policy.Generation
+
+	// List all RecoveryRuns in this namespace belonging to this policy.
+	var allRuns v1alpha1.RecoveryRunList
+	if err := r.List(ctx, &allRuns, client.InNamespace(policy.Namespace)); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	var policyRuns []v1alpha1.RecoveryRun
+	hasActiveRun := false
+	for i := range allRuns.Items {
+		run := allRuns.Items[i]
+		if run.Spec.PolicyRef.Name != policy.Name {
+			continue
+		}
+		policyRuns = append(policyRuns, run)
+		if !run.Status.Phase.IsTerminal() {
+			hasActiveRun = true
+		}
+	}
+
+	// Sync and persist Status.LastDrill BEFORE pruning so the latest result is never lost even if historyLimit is 0.
+	syncLastDrill(&policy, policyRuns)
+	if err := r.updateStatusIfChanged(ctx, &policy, originalStatus); err != nil {
+		return ctrl.Result{}, err
+	}
+	originalStatus = policy.Status.DeepCopy()
+
+	// Prune old terminal RecoveryRuns beyond configured history limits.
+	if err := r.pruneHistory(ctx, &policy, policyRuns); err != nil {
+		log.Error(err, "Failed to prune RecoveryRun history", "policy", policy.Name)
+		return ctrl.Result{}, err
+	}
+
+	// Parse 5-field UTC cron schedule.
+	sched, err := cronParser.Parse(policy.Spec.Schedule)
+	if err != nil {
+		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+			Type:               conditionScheduleValid,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: policy.Generation,
+			Reason:             "InvalidSchedule",
+			Message:            fmt.Sprintf("Invalid cron schedule: %v", err),
+		})
+		if updateErr := r.updateStatusIfChanged(ctx, &policy, originalStatus); updateErr != nil {
+			return ctrl.Result{}, updateErr
+		}
+		return ctrl.Result{}, nil
+	}
+
+	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+		Type:               conditionScheduleValid,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: policy.Generation,
+		Reason:             "ValidSchedule",
+		Message:            "Cron schedule is valid",
+	})
+
+	if policy.Spec.Suspend {
+		if err := r.updateStatusIfChanged(ctx, &policy, originalStatus); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	}
+
+	// Compute next scheduled slot from LastScheduledTime or CreationTimestamp.
+	base := policy.CreationTimestamp.UTC()
+	if policy.Status.LastScheduledTime != nil && !policy.Status.LastScheduledTime.IsZero() {
+		base = policy.Status.LastScheduledTime.UTC()
+	}
+	if base.IsZero() {
+		base = now
+	}
+
+	nextRun := sched.Next(base).UTC()
+	if nextRun.IsZero() {
+		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+			Type:               conditionScheduleValid,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: policy.Generation,
+			Reason:             "UnsatisfiableSchedule",
+			Message:            "Cron schedule has no upcoming execution time",
+		})
+		if updateErr := r.updateStatusIfChanged(ctx, &policy, originalStatus); updateErr != nil {
+			return ctrl.Result{}, updateErr
+		}
+		return ctrl.Result{}, nil
+	}
+	var nextScheduled time.Time
+
+	if !nextRun.After(now) {
+		// Advance to the latest due slot <= now to avoid a catch-up storm after downtime.
+		slot := nextRun
+		for i := 0; i < maxScheduleSkipSteps; i++ {
+			candidate := sched.Next(slot).UTC()
+			if candidate.IsZero() || candidate.After(now) {
+				break
+			}
+			slot = candidate
+		}
+		if nextAfterSlot := sched.Next(slot).UTC(); !nextAfterSlot.IsZero() && nextAfterSlot.Before(now) {
+			slot = now.Truncate(time.Minute)
+		}
+
+		concPolicy := policy.Spec.ConcurrencyPolicy
+		if concPolicy == "" {
+			concPolicy = v1alpha1.ForbidConcurrent
+		}
+
+		if concPolicy == v1alpha1.ForbidConcurrent && hasActiveRun {
+			log.Info("Skipping scheduled RecoveryRun because an active run already exists",
+				"policy", policy.Name, "slot", slot.Format(time.RFC3339))
+			policy.Status.LastScheduledTime = &metav1.Time{Time: slot}
+		} else {
+			runName := naming.CronRunName(policy.Name, slot)
+			newRun := &v1alpha1.RecoveryRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      runName,
+					Namespace: policy.Namespace,
+					Labels: map[string]string{
+						naming.LabelPolicy: policy.Name,
+					},
+				},
+				Spec: v1alpha1.RecoveryRunSpec{
+					PolicyRef: corev1.LocalObjectReference{
+						Name: policy.Name,
+					},
+				},
+			}
+			if err := r.Create(ctx, newRun); err != nil {
+				if !apierrors.IsAlreadyExists(err) {
+					log.Error(err, "Failed to create scheduled RecoveryRun", "policy", policy.Name, "run", runName)
+					return ctrl.Result{}, err
+				}
+			} else {
+				log.Info("Created scheduled RecoveryRun", "policy", policy.Name, "run", runName)
+			}
+			policy.Status.LastScheduledTime = &metav1.Time{Time: slot}
+		}
+
+		nextScheduled = sched.Next(slot).UTC()
+	} else {
+		nextScheduled = nextRun
+	}
+
+	if err := r.updateStatusIfChanged(ctx, &policy, originalStatus); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if nextScheduled.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	requeueAfter := nextScheduled.Sub(now)
+	if requeueAfter < time.Second {
+		requeueAfter = time.Second
+	}
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+func (r *RecoveryPolicyReconciler) now() time.Time {
+	if r.Clock != nil {
+		return r.Clock()
+	}
+	return time.Now()
+}
+
+func (r *RecoveryPolicyReconciler) updateStatusIfChanged(
+	ctx context.Context,
+	policy *v1alpha1.RecoveryPolicy,
+	original *v1alpha1.RecoveryPolicyStatus,
+) error {
+	if equality.Semantic.DeepEqual(*original, policy.Status) {
+		return nil
+	}
+	return r.Status().Update(ctx, policy)
+}
+
+func syncLastDrill(policy *v1alpha1.RecoveryPolicy, runs []v1alpha1.RecoveryRun) {
+	var terminalRuns []v1alpha1.RecoveryRun
+	var lastSuccessAt *metav1.Time
+
+	if policy.Status.LastDrill != nil && policy.Status.LastDrill.LastSuccessAt != nil {
+		lastSuccessAt = policy.Status.LastDrill.LastSuccessAt.DeepCopy()
+	}
+
+	for i := range runs {
+		run := runs[i]
+		if !run.Status.Phase.IsTerminal() {
+			continue
+		}
+		terminalRuns = append(terminalRuns, run)
+
+		if run.Status.Phase == v1alpha1.RecoveryRunPhaseDrillOnlySucceeded {
+			completed := runCompletedTime(&run)
+			if lastSuccessAt == nil || completed.After(lastSuccessAt.Time) {
+				lastSuccessAt = &metav1.Time{Time: completed}
+			}
+		}
+	}
+
+	if len(terminalRuns) == 0 {
+		return
+	}
+
+	sortRunsNewestFirst(terminalRuns)
+	latest := &terminalRuns[0]
+	completed := runCompletedTime(latest)
+	passed := latest.Status.Phase == v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+
+	summary := &v1alpha1.DrillSummary{
+		RunName:       latest.Name,
+		Passed:        passed,
+		CompletedAt:   &metav1.Time{Time: completed},
+		LastSuccessAt: lastSuccessAt,
+		Message:       latest.Status.Message,
+	}
+	if latest.Status.Drill != nil {
+		if latest.Status.Drill.RTOSeconds != nil {
+			summary.RTOSeconds = ptr.To(*latest.Status.Drill.RTOSeconds)
+		}
+		if latest.Status.Drill.RPOSeconds != nil {
+			summary.RPOSeconds = ptr.To(*latest.Status.Drill.RPOSeconds)
+		}
+		if latest.Status.Drill.Message != "" {
+			summary.Message = latest.Status.Drill.Message
+		}
+	}
+
+	policy.Status.LastDrill = summary
+}
+
+func (r *RecoveryPolicyReconciler) pruneHistory(
+	ctx context.Context,
+	policy *v1alpha1.RecoveryPolicy,
+	runs []v1alpha1.RecoveryRun,
+) error {
+	var succeeded []v1alpha1.RecoveryRun
+	var failed []v1alpha1.RecoveryRun
+
+	for i := range runs {
+		run := runs[i]
+		if !run.DeletionTimestamp.IsZero() {
+			continue
+		}
+		switch run.Status.Phase {
+		case v1alpha1.RecoveryRunPhaseDrillOnlySucceeded:
+			succeeded = append(succeeded, run)
+		case v1alpha1.RecoveryRunPhaseFailed:
+			failed = append(failed, run)
+		}
+	}
+
+	succLimit := int(policy.Spec.HistoryLimit.GetSuccessfulHistoryLimit())
+	failLimit := int(policy.Spec.HistoryLimit.GetFailedHistoryLimit())
+
+	if err := r.deleteExcessRuns(ctx, succeeded, succLimit); err != nil {
+		return err
+	}
+	return r.deleteExcessRuns(ctx, failed, failLimit)
+}
+
+func (r *RecoveryPolicyReconciler) deleteExcessRuns(ctx context.Context, runs []v1alpha1.RecoveryRun, limit int) error {
+	if limit < 0 {
+		limit = 0
+	}
+	if len(runs) <= limit {
+		return nil
+	}
+	sortRunsNewestFirst(runs)
+	for i := limit; i < len(runs); i++ {
+		if err := r.Delete(ctx, &runs[i]); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func runCompletedTime(run *v1alpha1.RecoveryRun) time.Time {
+	if run.Status.CompletedAt != nil && !run.Status.CompletedAt.IsZero() {
+		return run.Status.CompletedAt.UTC()
+	}
+	return run.CreationTimestamp.UTC()
+}
+
+func sortRunsNewestFirst(runs []v1alpha1.RecoveryRun) {
+	sort.Slice(runs, func(i, j int) bool {
+		ti := runCompletedTime(&runs[i])
+		tj := runCompletedTime(&runs[j])
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		if !runs[i].CreationTimestamp.Equal(&runs[j].CreationTimestamp) {
+			return runs[i].CreationTimestamp.After(runs[j].CreationTimestamp.Time)
+		}
+		return runs[i].Name > runs[j].Name
+	})
+}
+
+func mapRecoveryRunToPolicy(_ context.Context, obj client.Object) []reconcile.Request {
+	run, ok := obj.(*v1alpha1.RecoveryRun)
+	if !ok || run.Spec.PolicyRef.Name == "" {
+		return nil
+	}
+	return []reconcile.Request{
+		{
+			NamespacedName: types.NamespacedName{
+				Namespace: run.Namespace,
+				Name:      run.Spec.PolicyRef.Name,
+			},
+		},
+	}
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func (r *RecoveryPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&v1alpha1.RecoveryPolicy{}).
+		Watches(&v1alpha1.RecoveryRun{}, handler.EnqueueRequestsFromMapFunc(mapRecoveryRunToPolicy)).
+		Named("recoverypolicy").
+		Complete(r)
+}

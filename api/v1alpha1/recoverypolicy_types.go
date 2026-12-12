@@ -1,0 +1,489 @@
+package v1alpha1
+
+import (
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// ConcurrencyPolicy controls how concurrent RecoveryRuns for the same RecoveryPolicy are handled.
+// +kubebuilder:validation:Enum=Forbid
+type ConcurrencyPolicy string
+
+const (
+	// ForbidConcurrent prevents creating a new RecoveryRun while one is already active for this RecoveryPolicy.
+	ForbidConcurrent ConcurrencyPolicy = "Forbid"
+)
+
+// AmcheckMode defines the pg_amcheck verification depth.
+// +kubebuilder:validation:Enum=none;btree;heapallindexed
+type AmcheckMode string
+
+const (
+	AmcheckModeNone           AmcheckMode = "none"
+	AmcheckModeBtree          AmcheckMode = "btree"
+	AmcheckModeHeapAllIndexed AmcheckMode = "heapallindexed"
+)
+
+// Default timeout durations.
+const (
+	DefaultQueueTimeout    = 12 * time.Hour
+	DefaultRecoveryTimeout = 30 * time.Minute
+	DefaultVerifyTimeout   = 20 * time.Minute
+	DefaultTotalTimeout    = 90 * time.Minute
+)
+
+// HistoryLimitSpec configures how many completed RecoveryRuns to retain per RecoveryPolicy.
+type HistoryLimitSpec struct {
+	// successful is the number of successful terminal RecoveryRuns to retain.
+	// +kubebuilder:default=5
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	Successful *int32 `json:"successful,omitempty"`
+
+	// failed is the number of failed terminal RecoveryRuns to retain.
+	// +kubebuilder:default=5
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	Failed *int32 `json:"failed,omitempty"`
+}
+
+// BarmanObjectStoreSource is a convenience shorthand for the CloudNativePG barman-cloud CNPG-I plugin.
+type BarmanObjectStoreSource struct {
+	// objectStoreName is the name of the Read-Only ObjectStore CR in the quarantine namespace.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	ObjectStoreName string `json:"objectStoreName"`
+
+	// serverName is the server directory name inside the object store.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	ServerName string `json:"serverName"`
+}
+
+// CNPGPluginSource configures an arbitrary CNPG-I backup plugin as the recovery source.
+type CNPGPluginSource struct {
+	// name is the CNPG-I plugin name (e.g. barman-cloud.cloudnative-pg.io).
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Name string `json:"name"`
+
+	// parameters are passed to externalClusters[].plugin.parameters.
+	// +optional
+	Parameters map[string]string `json:"parameters,omitempty"`
+}
+
+// RecoveryTargetSpec defines optional Point-In-Time Recovery (PITR) targets.
+type RecoveryTargetSpec struct {
+	// backupID specifies an explicit backup ID to recover from.
+	// +optional
+	BackupID string `json:"backupID,omitempty"`
+
+	// targetTime specifies the target recovery timestamp (RFC3339 or PostgreSQL timestamp).
+	// +optional
+	TargetTime string `json:"targetTime,omitempty"`
+
+	// targetLSN specifies the target WAL LSN.
+	// +optional
+	TargetLSN string `json:"targetLSN,omitempty"`
+
+	// targetName specifies a named restore point.
+	// +optional
+	TargetName string `json:"targetName,omitempty"`
+
+	// targetXID specifies a transaction ID to recover up to.
+	// +optional
+	TargetXID string `json:"targetXID,omitempty"`
+
+	// targetTLI specifies the target timeline ID.
+	// +optional
+	TargetTLI string `json:"targetTLI,omitempty"`
+
+	// exclusive stops recovery just before the specified target when true.
+	// +optional
+	Exclusive *bool `json:"exclusive,omitempty"`
+}
+
+// SourceSpec defines where the quarantine Cluster recovers production backups from.
+// +kubebuilder:validation:XValidation:rule="(has(self.barmanObjectStore) && !has(self.plugin)) || (!has(self.barmanObjectStore) && has(self.plugin))",message="exactly one of barmanObjectStore or plugin must be specified"
+type SourceSpec struct {
+	// barmanObjectStore configures recovery from a CNPG-I barman-cloud ObjectStore.
+	// +optional
+	BarmanObjectStore *BarmanObjectStoreSource `json:"barmanObjectStore,omitempty"`
+
+	// plugin configures recovery from any CNPG-I backup plugin.
+	// +optional
+	Plugin *CNPGPluginSource `json:"plugin,omitempty"`
+
+	// recoveryTarget optionally constrains recovery to a specific PITR target.
+	// +optional
+	RecoveryTarget *RecoveryTargetSpec `json:"recoveryTarget,omitempty"`
+}
+
+// ExtensionSpec configures a CNPG ImageVolume extension (PostgreSQL 18+ and Kubernetes >= 1.33/1.35).
+type ExtensionSpec struct {
+	// name is the extension identifier.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Name string `json:"name"`
+
+	// image is the OCI image reference containing the extension files.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Image string `json:"image"`
+
+	// extensionControlPath lists relative paths to extension control files inside the image.
+	// +optional
+	ExtensionControlPath []string `json:"extensionControlPath,omitempty"`
+
+	// dynamicLibraryPath lists relative paths to shared libraries inside the image.
+	// +optional
+	DynamicLibraryPath []string `json:"dynamicLibraryPath,omitempty"`
+
+	// ldLibraryPath lists relative paths to system libraries inside the image.
+	// +optional
+	LdLibraryPath []string `json:"ldLibraryPath,omitempty"`
+}
+
+// RecoverySpec defines the ephemeral quarantine CNPG Cluster configuration.
+type RecoverySpec struct {
+	// imageName is the PostgreSQL container image. Must match production OS/glibc.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	ImageName string `json:"imageName"`
+
+	// storageSize is the PVC size for PGDATA in the quarantine Cluster.
+	// +required
+	StorageSize resource.Quantity `json:"storageSize"`
+
+	// storageClassName is the StorageClass for the quarantine PVC.
+	// +optional
+	StorageClassName *string `json:"storageClassName,omitempty"`
+
+	// resources specifies compute requests and limits for the quarantine PostgreSQL pod.
+	// +optional
+	Resources corev1.ResourceRequirements `json:"resources,omitzero"`
+
+	// nodeSelector constrains scheduling of the quarantine PostgreSQL pod.
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+
+	// sharedPreloadLibraries passes Cluster.spec.postgresql.shared_preload_libraries.
+	// +optional
+	SharedPreloadLibraries []string `json:"sharedPreloadLibraries,omitempty"`
+
+	// extensions passes CNPG postgresql.extensions (ImageVolume, PG 18+ only).
+	// +optional
+	Extensions []ExtensionSpec `json:"extensions,omitempty"`
+
+	// postgresqlParameters passes additional PostgreSQL GUC parameters.
+	// +optional
+	PostgreSQLParameters map[string]string `json:"postgresqlParameters,omitempty"`
+}
+
+// AmcheckSpec configures pg_amcheck verification.
+type AmcheckSpec struct {
+	// mode selects verification depth: none, btree, or heapallindexed.
+	// +kubebuilder:default="btree"
+	// +optional
+	Mode AmcheckMode `json:"mode,omitempty"`
+
+	// jobs sets parallelism (--jobs) for pg_amcheck.
+	// +kubebuilder:default=2
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16
+	// +optional
+	Jobs int32 `json:"jobs,omitempty"`
+
+	// excludeDatabases lists database names to skip during pg_amcheck.
+	// +optional
+	ExcludeDatabases []string `json:"excludeDatabases,omitempty"`
+}
+
+// SQLAssertion defines a fail-closed read-only SQL check returning exactly 1 row x 1 boolean == true.
+type SQLAssertion struct {
+	// name uniquely identifies this assertion in status reports.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +required
+	Name string `json:"name"`
+
+	// database is the target database name to execute the query against.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Database string `json:"database"`
+
+	// query must return exactly 1 row with 1 boolean column equal to true.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Query string `json:"query"`
+}
+
+// VerifySpec configures restore verification checks.
+type VerifySpec struct {
+	// enabled toggles verification checks.
+	// +kubebuilder:default=true
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// rtoThreshold is the maximum acceptable recovery time objective.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="rtoThreshold must be a positive duration"
+	// +optional
+	RTOThreshold *metav1.Duration `json:"rtoThreshold,omitempty"`
+
+	// rpoThreshold is the maximum acceptable technical recovery point objective.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="rpoThreshold must be a positive duration"
+	// +optional
+	RPOThreshold *metav1.Duration `json:"rpoThreshold,omitempty"`
+
+	// amcheck configures pg_amcheck index/heap verification.
+	// +kubebuilder:default={}
+	// +optional
+	Amcheck AmcheckSpec `json:"amcheck,omitzero"`
+
+	// assertions lists read-only SQL assertions evaluated after recovery.
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Assertions []SQLAssertion `json:"assertions,omitempty"`
+}
+
+// IsEnabled returns whether verification is enabled (defaults to true).
+func (v VerifySpec) IsEnabled() bool {
+	if v.Enabled == nil {
+		return true
+	}
+	return *v.Enabled
+}
+
+// GetAmcheckMode returns the effective pg_amcheck mode (defaults to btree).
+func (v VerifySpec) GetAmcheckMode() AmcheckMode {
+	if v.Amcheck.Mode == "" {
+		return AmcheckModeBtree
+	}
+	return v.Amcheck.Mode
+}
+
+// GetAmcheckJobs returns the effective pg_amcheck parallelism (defaults to 2).
+func (v VerifySpec) GetAmcheckJobs() int32 {
+	if v.Amcheck.Jobs <= 0 {
+		return 2
+	}
+	return v.Amcheck.Jobs
+}
+
+// TimeoutsSpec defines per-phase and total execution timeouts for a RecoveryRun.
+type TimeoutsSpec struct {
+	// queue is the maximum time a RecoveryRun may wait in Queued state (excluded from total).
+	// +kubebuilder:default="12h"
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="queue timeout must be a positive duration"
+	// +optional
+	Queue *metav1.Duration `json:"queue,omitempty"`
+
+	// recovery is the maximum time for Restoring phase.
+	// +kubebuilder:default="30m"
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="recovery timeout must be a positive duration"
+	// +optional
+	Recovery *metav1.Duration `json:"recovery,omitempty"`
+
+	// verify is the maximum time for Verifying phase.
+	// +kubebuilder:default="20m"
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="verify timeout must be a positive duration"
+	// +optional
+	Verify *metav1.Duration `json:"verify,omitempty"`
+
+	// total is the maximum execution time measured from recoveryStartedAt (excludes Queued wait).
+	// +kubebuilder:default="90m"
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="total timeout must be a positive duration"
+	// +optional
+	Total *metav1.Duration `json:"total,omitempty"`
+}
+
+func (t TimeoutsSpec) GetQueueTimeout() time.Duration {
+	if t.Queue != nil && t.Queue.Duration > 0 {
+		return t.Queue.Duration
+	}
+	return DefaultQueueTimeout
+}
+
+func (t TimeoutsSpec) GetRecoveryTimeout() time.Duration {
+	if t.Recovery != nil && t.Recovery.Duration > 0 {
+		return t.Recovery.Duration
+	}
+	return DefaultRecoveryTimeout
+}
+
+func (t TimeoutsSpec) GetVerifyTimeout() time.Duration {
+	if t.Verify != nil && t.Verify.Duration > 0 {
+		return t.Verify.Duration
+	}
+	return DefaultVerifyTimeout
+}
+
+func (t TimeoutsSpec) GetTotalTimeout() time.Duration {
+	if t.Total != nil && t.Total.Duration > 0 {
+		return t.Total.Duration
+	}
+	return DefaultTotalTimeout
+}
+
+// RecoveryPolicySpec defines the desired state of RecoveryPolicy.
+type RecoveryPolicySpec struct {
+	// schedule is a standard 5-field cron expression (UTC) for triggering RecoveryRuns.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Schedule string `json:"schedule"`
+
+	// suspend stops creating new scheduled RecoveryRuns without cancelling active or queued runs.
+	// +kubebuilder:default=false
+	// +optional
+	Suspend bool `json:"suspend,omitempty"`
+
+	// concurrencyPolicy controls concurrent RecoveryRuns for this RecoveryPolicy.
+	// +kubebuilder:default="Forbid"
+	// +optional
+	ConcurrencyPolicy ConcurrencyPolicy `json:"concurrencyPolicy,omitempty"`
+
+	// concurrencyGroup groups policies sharing a concurrency slot pool.
+	// +kubebuilder:default="default"
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	ConcurrencyGroup string `json:"concurrencyGroup,omitempty"`
+
+	// historyLimit controls retention of completed RecoveryRuns.
+	// +kubebuilder:default={}
+	// +optional
+	HistoryLimit HistoryLimitSpec `json:"historyLimit,omitzero"`
+
+	// source defines the production backup source in read-only mode.
+	// +required
+	Source SourceSpec `json:"source"`
+
+	// recovery defines the ephemeral quarantine CNPG Cluster configuration.
+	// +required
+	Recovery RecoverySpec `json:"recovery"`
+
+	// verify defines DR verification checks (RTO/RPO, pg_amcheck, SQL assertions).
+	// +kubebuilder:default={}
+	// +optional
+	Verify VerifySpec `json:"verify,omitzero"`
+
+	// timeouts defines queue, per-phase, and total execution timeouts.
+	// +kubebuilder:default={}
+	// +optional
+	Timeouts TimeoutsSpec `json:"timeouts,omitzero"`
+}
+
+// GetSuccessfulHistoryLimit returns the number of successful runs to retain (defaults to 5).
+func (h HistoryLimitSpec) GetSuccessfulHistoryLimit() int32 {
+	if h.Successful == nil {
+		return 5
+	}
+	return *h.Successful
+}
+
+// GetFailedHistoryLimit returns the number of failed runs to retain (defaults to 5).
+func (h HistoryLimitSpec) GetFailedHistoryLimit() int32 {
+	if h.Failed == nil {
+		return 5
+	}
+	return *h.Failed
+}
+
+// DrillSummary stores the latest DR drill result on RecoveryPolicy.status for Prometheus metrics.
+type DrillSummary struct {
+	// runName is the RecoveryRun that produced this summary.
+	// +optional
+	RunName string `json:"runName,omitempty"`
+
+	// passed indicates whether the latest drill passed all checks.
+	Passed bool `json:"passed"`
+
+	// completedAt is when the drill completed.
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+
+	// lastSuccessAt is when the last successful drill completed.
+	// +optional
+	LastSuccessAt *metav1.Time `json:"lastSuccessAt,omitempty"`
+
+	// rtoSeconds is the measured recovery time in seconds.
+	// +optional
+	RTOSeconds *int64 `json:"rtoSeconds,omitempty"`
+
+	// rpoSeconds is the measured technical RPO in seconds (nil if no transactions after base backup).
+	// +optional
+	RPOSeconds *int64 `json:"rpoSeconds,omitempty"`
+
+	// message is a sanitized summary without raw PII or Postgres DETAIL.
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// RecoveryPolicyStatus defines the observed state of RecoveryPolicy.
+type RecoveryPolicyStatus struct {
+	// observedGeneration is the latest spec generation processed by the controller.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// lastScheduledTime is the last time a cron RecoveryRun was scheduled.
+	// +optional
+	LastScheduledTime *metav1.Time `json:"lastScheduledTime,omitempty"`
+
+	// lastDrill holds the latest completed drill summary (source of truth for Prometheus collector).
+	// +optional
+	LastDrill *DrillSummary `json:"lastDrill,omitempty"`
+
+	// conditions represent the current state of the RecoveryPolicy resource.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=recpol
+// +kubebuilder:printcolumn:name="Schedule",type=string,JSONPath=".spec.schedule"
+// +kubebuilder:printcolumn:name="Suspend",type=boolean,JSONPath=".spec.suspend"
+// +kubebuilder:printcolumn:name="Drill",type=boolean,JSONPath=".status.lastDrill.passed"
+// +kubebuilder:printcolumn:name="RTO(s)",type=integer,JSONPath=".status.lastDrill.rtoSeconds"
+// +kubebuilder:printcolumn:name="RPO(s)",type=integer,JSONPath=".status.lastDrill.rpoSeconds"
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=".metadata.creationTimestamp"
+
+// RecoveryPolicy is the Schema for the recoverypolicies API.
+type RecoveryPolicy struct {
+	metav1.TypeMeta `json:",inline"`
+
+	// metadata is a standard object metadata
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+
+	// spec defines the desired state of RecoveryPolicy
+	// +required
+	Spec RecoveryPolicySpec `json:"spec"`
+
+	// status defines the observed state of RecoveryPolicy
+	// +optional
+	Status RecoveryPolicyStatus `json:"status,omitzero"`
+}
+
+// +kubebuilder:object:root=true
+
+// RecoveryPolicyList contains a list of RecoveryPolicy.
+type RecoveryPolicyList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitzero"`
+	Items           []RecoveryPolicy `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(func(s *runtime.Scheme) error {
+		s.AddKnownTypes(SchemeGroupVersion, &RecoveryPolicy{}, &RecoveryPolicyList{})
+		return nil
+	})
+}

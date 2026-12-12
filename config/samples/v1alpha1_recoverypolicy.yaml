@@ -1,0 +1,47 @@
+apiVersion: cnpg-mint.io/v1alpha1
+kind: RecoveryPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: cnpg-mint
+    app.kubernetes.io/managed-by: kustomize
+  name: recoverypolicy-sample
+spec:
+  schedule: "0 3 * * *"
+  suspend: false
+  concurrencyPolicy: Forbid
+  concurrencyGroup: default
+  historyLimit:
+    successful: 5
+    failed: 5
+  source:
+    barmanObjectStore:
+      objectStoreName: app-prod-ro-store
+      serverName: app-pg
+  recovery:
+    imageName: ghcr.io/cloudnative-pg/postgresql:16.4
+    storageSize: 50Gi
+    resources:
+      requests:
+        cpu: "500m"
+        memory: "1Gi"
+      limits:
+        cpu: "2"
+        memory: "4Gi"
+    postgresqlParameters:
+      maintenance_work_mem: "256MB"
+  verify:
+    enabled: true
+    rtoThreshold: "15m"
+    rpoThreshold: "24h"
+    amcheck:
+      mode: btree
+      jobs: 2
+    assertions:
+      - name: users-non-empty
+        database: app
+        query: "SELECT count(*) > 0 FROM users"
+  timeouts:
+    queue: "12h"
+    recovery: "30m"
+    verify: "20m"
+    total: "90m"

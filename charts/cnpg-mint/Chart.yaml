@@ -1,0 +1,20 @@
+apiVersion: v2
+name: cnpg-mint
+description: Automated disaster recovery verification operator for CloudNativePG
+type: application
+version: 0.1.0
+appVersion: "v0.1.0"
+home: https://github.com/Dusyachkin/cnpg-mint
+sources:
+  - https://github.com/Dusyachkin/cnpg-mint
+keywords:
+  - kubernetes
+  - operator
+  - postgresql
+  - cloudnative-pg
+  - cnpg
+  - disaster-recovery
+  - backup-verification
+maintainers:
+  - name: Dusyachkin
+    url: https://github.com/Dusyachkin

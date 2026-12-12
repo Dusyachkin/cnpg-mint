@@ -1,0 +1,5 @@
+## Append samples of your project ##
+resources:
+- v1alpha1_recoverypolicy.yaml
+- v1alpha1_recoveryrun.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples

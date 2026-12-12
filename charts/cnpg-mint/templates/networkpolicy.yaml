@@ -1,0 +1,175 @@
+{{- if .Values.quarantineNetworkPolicies.enabled }}
+# Default deny all ingress and egress traffic in the quarantine namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "cnpg-mint.fullname" . }}-default-deny
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cnpg-mint.labels" . | nindent 4 }}
+    app.kubernetes.io/component: quarantine-security
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Allow required traffic for ephemeral quarantine CloudNativePG pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "cnpg-mint.fullname" . }}-pg-policy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cnpg-mint.labels" . | nindent 4 }}
+    app.kubernetes.io/component: quarantine-security
+spec:
+  podSelector:
+    matchExpressions:
+      - key: cnpg.io/cluster
+        operator: Exists
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.quarantineNetworkPolicies.cnpgSystemNamespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cloudnative-pg
+      ports:
+        - protocol: TCP
+          port: 8000
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg-mint.io/role: verify
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.quarantineNetworkPolicies.dnsNamespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.quarantineNetworkPolicies.dnsPodLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- with .Values.quarantineNetworkPolicies.kubeApiServer.cidrs }}
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.quarantineNetworkPolicies.kubeApiServer.port }}
+    {{- end }}
+    {{- with .Values.quarantineNetworkPolicies.objectStore.cidrs }}
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        {{- range $.Values.quarantineNetworkPolicies.objectStore.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+---
+# Restrict verification worker Jobs strictly to DNS and quarantine PostgreSQL pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "cnpg-mint.fullname" . }}-verify-job-policy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cnpg-mint.labels" . | nindent 4 }}
+    app.kubernetes.io/component: quarantine-security
+spec:
+  podSelector:
+    matchLabels:
+      cnpg-mint.io/role: verify
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.quarantineNetworkPolicies.dnsNamespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.quarantineNetworkPolicies.dnsPodLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: cnpg.io/cluster
+                operator: Exists
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# Allow egress (and optional metrics ingress) for the cnpg-mint controller-manager.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "cnpg-mint.fullname" . }}-manager-policy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cnpg-mint.labels" . | nindent 4 }}
+    app.kubernetes.io/component: quarantine-security
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "cnpg-mint.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Egress
+    {{- if and .Values.metrics.enabled .Values.quarantineNetworkPolicies.metricsIngressNamespaceSelector }}
+    - Ingress
+    {{- end }}
+  {{- if and .Values.metrics.enabled .Values.quarantineNetworkPolicies.metricsIngressNamespaceSelector }}
+  ingress:
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.quarantineNetworkPolicies.metricsIngressNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ include "cnpg-mint.metricsPort" . }}
+  {{- end }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.quarantineNetworkPolicies.dnsNamespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.quarantineNetworkPolicies.dnsPodLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- with .Values.quarantineNetworkPolicies.kubeApiServer.cidrs }}
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.quarantineNetworkPolicies.kubeApiServer.port }}
+    {{- end }}
+{{- end }}

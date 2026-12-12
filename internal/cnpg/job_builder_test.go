@@ -1,0 +1,273 @@
+package cnpg
+
+import (
+	"encoding/json"
+	"reflect"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+
+	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+)
+
+func TestBuildVerifyJob(t *testing.T) {
+	policy, run := basePolicyAndRun()
+	policy.Spec.Verify = v1alpha1.VerifySpec{
+		Amcheck: v1alpha1.AmcheckSpec{
+			Mode:             v1alpha1.AmcheckModeHeapAllIndexed,
+			Jobs:             4,
+			ExcludeDatabases: []string{"template0", "scratch"},
+		},
+		Assertions: []v1alpha1.SQLAssertion{
+			{
+				Name:     "orders-not-empty",
+				Database: "orders",
+				Query:    "SELECT count(*) > 0 FROM orders",
+			},
+		},
+	}
+
+	const (
+		clusterName = "mint-prod-orders-abc123"
+		jobName     = "mint-prod-orders-abc123-verify"
+		workerImage = "ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.0"
+	)
+
+	job, err := BuildVerifyJob(policy, run, clusterName, jobName, workerImage)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if job.Name != jobName {
+		t.Errorf("Job.Name = %q, want %q", job.Name, jobName)
+	}
+	if job.Namespace != run.Namespace {
+		t.Errorf("Job.Namespace = %q, want %q", job.Namespace, run.Namespace)
+	}
+
+	wantLabels := map[string]string{
+		"cnpg-mint.io/policy": policy.Name,
+		"cnpg-mint.io/run":    run.Name,
+		"cnpg-mint.io/role":   "verify",
+	}
+	if !reflect.DeepEqual(job.Labels, wantLabels) {
+		t.Errorf("Job.Labels = %v, want %v", job.Labels, wantLabels)
+	}
+	if !reflect.DeepEqual(job.Spec.Template.Labels, wantLabels) {
+		t.Errorf("PodTemplate.Labels = %v, want %v", job.Spec.Template.Labels, wantLabels)
+	}
+
+	if job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 {
+		t.Errorf("BackoffLimit = %v, want 0", job.Spec.BackoffLimit)
+	}
+
+	podSpec := job.Spec.Template.Spec
+	if podSpec.RestartPolicy != corev1.RestartPolicyNever {
+		t.Errorf("RestartPolicy = %q, want Never", podSpec.RestartPolicy)
+	}
+	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken != false {
+		t.Errorf("AutomountServiceAccountToken = %v, want false", podSpec.AutomountServiceAccountToken)
+	}
+
+	// PodSecurityContext (PSS restricted).
+	psc := podSpec.SecurityContext
+	if psc == nil {
+		t.Fatalf("PodSecurityContext must not be nil")
+	}
+	if psc.RunAsNonRoot == nil || !*psc.RunAsNonRoot {
+		t.Errorf("RunAsNonRoot = %v, want true", psc.RunAsNonRoot)
+	}
+	if psc.RunAsUser == nil || *psc.RunAsUser != 65532 {
+		t.Errorf("RunAsUser = %v, want 65532", psc.RunAsUser)
+	}
+	if psc.RunAsGroup == nil || *psc.RunAsGroup != 65532 {
+		t.Errorf("RunAsGroup = %v, want 65532", psc.RunAsGroup)
+	}
+	if psc.FSGroup == nil || *psc.FSGroup != 65532 {
+		t.Errorf("FSGroup = %v, want 65532", psc.FSGroup)
+	}
+	if psc.SeccompProfile == nil || psc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Errorf("SeccompProfile = %+v, want RuntimeDefault", psc.SeccompProfile)
+	}
+
+	// Container security context (PSS restricted) & termination message.
+	if len(podSpec.Containers) != 1 {
+		t.Fatalf("len(Containers) = %d, want 1", len(podSpec.Containers))
+	}
+	c := podSpec.Containers[0]
+	if c.Image != workerImage {
+		t.Errorf("Container.Image = %q, want %q", c.Image, workerImage)
+	}
+	if c.SecurityContext == nil {
+		t.Fatalf("Container.SecurityContext must not be nil")
+	}
+	if c.SecurityContext.AllowPrivilegeEscalation == nil || *c.SecurityContext.AllowPrivilegeEscalation != false {
+		t.Errorf("AllowPrivilegeEscalation = %v, want false", c.SecurityContext.AllowPrivilegeEscalation)
+	}
+	if c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem {
+		t.Errorf("ReadOnlyRootFilesystem = %v, want true", c.SecurityContext.ReadOnlyRootFilesystem)
+	}
+	if c.SecurityContext.Capabilities == nil || !reflect.DeepEqual(c.SecurityContext.Capabilities.Drop, []corev1.Capability{"ALL"}) {
+		t.Errorf("Capabilities = %+v, want Drop=[ALL]", c.SecurityContext.Capabilities)
+	}
+	if c.TerminationMessagePath != TerminationLogPath {
+		t.Errorf("TerminationMessagePath = %q, want %q", c.TerminationMessagePath, TerminationLogPath)
+	}
+	if c.TerminationMessagePolicy != corev1.TerminationMessageReadFile {
+		t.Errorf("TerminationMessagePolicy = %q, want File", c.TerminationMessagePolicy)
+	}
+
+	// Volumes & VolumeMounts.
+	volByName := make(map[string]corev1.Volume, len(podSpec.Volumes))
+	for _, v := range podSpec.Volumes {
+		volByName[v.Name] = v
+	}
+	tmpVol, ok := volByName["tmp"]
+	if !ok || tmpVol.EmptyDir == nil {
+		t.Errorf("tmp volume must be EmptyDir, got %+v", tmpVol)
+	}
+	caVol, ok := volByName["pg-ca"]
+	if !ok || caVol.Secret == nil {
+		t.Fatalf("pg-ca volume must be Secret, got %+v", caVol)
+	}
+	if caVol.Secret.SecretName != clusterName+"-ca" {
+		t.Errorf("pg-ca SecretName = %q, want %q", caVol.Secret.SecretName, clusterName+"-ca")
+	}
+	wantItems := []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}
+	if !reflect.DeepEqual(caVol.Secret.Items, wantItems) {
+		t.Errorf("pg-ca Items = %+v, want strictly %+v (no ca.key)", caVol.Secret.Items, wantItems)
+	}
+
+	mountByName := make(map[string]corev1.VolumeMount, len(c.VolumeMounts))
+	for _, m := range c.VolumeMounts {
+		mountByName[m.Name] = m
+	}
+	if m, ok := mountByName["tmp"]; !ok || m.MountPath != "/tmp" || m.ReadOnly {
+		t.Errorf("tmp mount = %+v, want /tmp writable", m)
+	}
+	if m, ok := mountByName["pg-ca"]; !ok || m.MountPath != "/certs" || !m.ReadOnly {
+		t.Errorf("pg-ca mount = %+v, want /certs ReadOnly=true", m)
+	}
+
+	// Env vars.
+	envByName := make(map[string]corev1.EnvVar, len(c.Env))
+	for _, e := range c.Env {
+		envByName[e.Name] = e
+	}
+	assertEnvVal := func(name, want string) {
+		t.Helper()
+		e, ok := envByName[name]
+		if !ok {
+			t.Errorf("missing env var %q", name)
+			return
+		}
+		if e.Value != want {
+			t.Errorf("env %s = %q, want %q", name, e.Value, want)
+		}
+	}
+	assertEnvSecret := func(name, secretName, key string) {
+		t.Helper()
+		e, ok := envByName[name]
+		if !ok || e.ValueFrom == nil || e.ValueFrom.SecretKeyRef == nil {
+			t.Errorf("env %s must use SecretKeyRef", name)
+			return
+		}
+		ref := e.ValueFrom.SecretKeyRef
+		if ref.Name != secretName || ref.Key != key {
+			t.Errorf("env %s SecretKeyRef = %s/%s, want %s/%s", name, ref.Name, ref.Key, secretName, key)
+		}
+	}
+
+	assertEnvVal("HOME", "/tmp")
+	assertEnvVal("PGHOST", clusterName+"-rw")
+	assertEnvVal("PGPORT", "5432")
+	assertEnvSecret("PGUSER", clusterName+"-superuser", "username")
+	assertEnvSecret("PGPASSWORD", clusterName+"-superuser", "password")
+	assertEnvVal("PGSSLMODE", "verify-ca")
+	assertEnvVal("PGSSLROOTCERT", "/certs/ca.crt")
+
+	cfgEnv, ok := envByName[VerifyConfigEnv]
+	if !ok {
+		t.Fatalf("missing env var %q", VerifyConfigEnv)
+	}
+	var gotCfg VerifyJobConfig
+	if err := json.Unmarshal([]byte(cfgEnv.Value), &gotCfg); err != nil {
+		t.Fatalf("failed to unmarshal %s: %v", VerifyConfigEnv, err)
+	}
+	wantCfg := VerifyJobConfig{
+		Amcheck: AmcheckConfig{
+			Mode:             v1alpha1.AmcheckModeHeapAllIndexed,
+			Jobs:             4,
+			ExcludeDatabases: []string{"template0", "scratch"},
+		},
+		Assertions: []v1alpha1.SQLAssertion{
+			{
+				Name:     "orders-not-empty",
+				Database: "orders",
+				Query:    "SELECT count(*) > 0 FROM orders",
+			},
+		},
+		StatementTimeout: "30s",
+	}
+	if !reflect.DeepEqual(gotCfg, wantCfg) {
+		t.Errorf("VerifyJobConfig = %+v, want %+v", gotCfg, wantCfg)
+	}
+}
+
+func TestBuildVerifyJob_Defaults(t *testing.T) {
+	policy, run := basePolicyAndRun()
+	policy.Spec.Verify = v1alpha1.VerifySpec{}
+
+	job, err := BuildVerifyJob(policy, run, "mint-c1", "mint-c1-verify", "worker:latest")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var cfgJSON string
+	for _, e := range job.Spec.Template.Spec.Containers[0].Env {
+		if e.Name == VerifyConfigEnv {
+			cfgJSON = e.Value
+			break
+		}
+	}
+	var cfg VerifyJobConfig
+	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
+		t.Fatalf("failed to unmarshal config: %v", err)
+	}
+	if cfg.Amcheck.Mode != v1alpha1.AmcheckModeBtree {
+		t.Errorf("default Amcheck.Mode = %q, want %q", cfg.Amcheck.Mode, v1alpha1.AmcheckModeBtree)
+	}
+	if cfg.Amcheck.Jobs != 2 {
+		t.Errorf("default Amcheck.Jobs = %d, want 2", cfg.Amcheck.Jobs)
+	}
+	if cfg.StatementTimeout != "30s" {
+		t.Errorf("StatementTimeout = %q, want 30s", cfg.StatementTimeout)
+	}
+}
+
+func TestBuildVerifyJob_Errors(t *testing.T) {
+	policy, run := basePolicyAndRun()
+
+	cases := []struct {
+		name        string
+		policy      *v1alpha1.RecoveryPolicy
+		run         *v1alpha1.RecoveryRun
+		clusterName string
+		jobName     string
+		workerImage string
+	}{
+		{"nil policy", nil, run, "c1", "j1", "img"},
+		{"nil run", policy, nil, "c1", "j1", "img"},
+		{"empty clusterName", policy, run, "", "j1", "img"},
+		{"empty jobName", policy, run, "c1", "", "img"},
+		{"empty workerImage", policy, run, "c1", "j1", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := BuildVerifyJob(tc.policy, tc.run, tc.clusterName, tc.jobName, tc.workerImage); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}

@@ -1,0 +1,112 @@
+# Default values for cnpg-mint.
+# Install cnpg-mint into a dedicated quarantine namespace, e.g.:
+#   helm install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
+#     --namespace cnpg-mint-quarantine --create-namespace
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/dusyachkin/cnpg-mint
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+worker:
+  image:
+    repository: ghcr.io/dusyachkin/cnpg-mint-worker
+    # Overrides the worker image tag whose default is the chart appVersion.
+    tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automount: true
+  annotations: {}
+  name: ""
+
+rbac:
+  create: true
+
+controller:
+  leaderElect: true
+  maxConcurrent: 1
+  reaperInterval: 1m
+  # Optional comma-separated list of namespaces to watch.
+  # Defaults to the release namespace via the downward API.
+  watchNamespaces: ""
+  extraArgs: []
+
+metrics:
+  enabled: true
+  # Serve metrics over HTTPS with Kubernetes authn/authz (TokenReview/SubjectAccessReview).
+  # Set to false to serve plain HTTP on port 8080 inside the cluster.
+  secure: true
+  port: 8443
+  rbac:
+    create: true
+  service:
+    type: ClusterIP
+    annotations: {}
+  serviceMonitor:
+    enabled: false
+    namespace: ""
+    interval: 30s
+    scrapeTimeout: 10s
+    additionalLabels: {}
+    insecureSkipVerify: true
+
+quarantineNetworkPolicies:
+  # Enable opinionated default-deny quarantine NetworkPolicies isolating ephemeral
+  # PostgreSQL pods and verification worker Jobs.
+  enabled: false
+  cnpgSystemNamespace: cnpg-system
+  dnsNamespace: kube-system
+  dnsPodLabels:
+    k8s-app: kube-dns
+  # Post-DNAT Kubernetes API server CIDRs required by CNPG instance-manager and controller-manager.
+  kubeApiServer:
+    port: 6443
+    cidrs: []
+    # - 198.51.100.10/32
+  # Read-only S3 / object storage endpoints allowed ONLY for ephemeral PostgreSQL pods (never worker Jobs).
+  objectStore:
+    ports:
+      - 443
+    cidrs: []
+    # - 203.0.113.20/32
+  # Optional namespace selector allowed to scrape the manager metrics endpoint.
+  metricsIngressNamespaceSelector: {}
+  # matchLabels:
+  #   metrics: enabled
+
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 128Mi
+  requests:
+    cpu: 10m
+    memory: 64Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+terminationGracePeriodSeconds: 10

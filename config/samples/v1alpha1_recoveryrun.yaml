@@ -1,0 +1,10 @@
+apiVersion: cnpg-mint.io/v1alpha1
+kind: RecoveryRun
+metadata:
+  labels:
+    app.kubernetes.io/name: cnpg-mint
+    app.kubernetes.io/managed-by: kustomize
+  name: recoveryrun-sample
+spec:
+  policyRef:
+    name: recoverypolicy-sample
