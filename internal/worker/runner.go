@@ -81,8 +81,7 @@ func DefaultExec(ctx context.Context, name string, args ...string) ([]byte, int,
 		return stderr.Bytes(), 0, nil
 	}
 
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		return stderr.Bytes(), exitErr.ExitCode(), err
 	}
 	return stderr.Bytes(), -1, err
@@ -377,8 +376,7 @@ func validateStatementTimeout(raw string) (time.Duration, error) {
 // sanitizeAssertionError formats assertion failures without leaking PII, Postgres DETAIL, or column values.
 // For *pgconn.PgError it records ONLY the assertion name and SQLSTATE code.
 func sanitizeAssertionError(name string, err error) string {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		return fmt.Sprintf("assertion %q failed: SQLSTATE %s", name, pgErr.Code)
 	}
 	return fmt.Sprintf("assertion %q failed: %s", name, sanitizeShortText(err.Error(), maxGeneralErrBytes))

@@ -1,9 +1,10 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -14,7 +15,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -128,6 +128,31 @@ func (r *RecoveryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
+	nextScheduled, err := r.scheduleNextRun(ctx, &policy, sched, now, hasActiveRun)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if err := r.updateStatusIfChanged(ctx, &policy, originalStatus); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if nextScheduled.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	requeueAfter := max(nextScheduled.Sub(now), time.Second)
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+func (r *RecoveryPolicyReconciler) scheduleNextRun(
+	ctx context.Context,
+	policy *v1alpha1.RecoveryPolicy,
+	sched cron.Schedule,
+	now time.Time,
+	hasActiveRun bool,
+) (time.Time, error) {
+	log := logf.FromContext(ctx)
+
 	// Compute next scheduled slot from LastScheduledTime or CreationTimestamp.
 	base := policy.CreationTimestamp.UTC()
 	if policy.Status.LastScheduledTime != nil && !policy.Status.LastScheduledTime.IsZero() {
@@ -146,80 +171,63 @@ func (r *RecoveryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			Reason:             "UnsatisfiableSchedule",
 			Message:            "Cron schedule has no upcoming execution time",
 		})
-		if updateErr := r.updateStatusIfChanged(ctx, &policy, originalStatus); updateErr != nil {
-			return ctrl.Result{}, updateErr
-		}
-		return ctrl.Result{}, nil
+		return time.Time{}, nil
 	}
-	var nextScheduled time.Time
 
-	if !nextRun.After(now) {
-		// Advance to the latest due slot <= now to avoid a catch-up storm after downtime.
-		slot := nextRun
-		for i := 0; i < maxScheduleSkipSteps; i++ {
-			candidate := sched.Next(slot).UTC()
-			if candidate.IsZero() || candidate.After(now) {
-				break
-			}
-			slot = candidate
-		}
-		if nextAfterSlot := sched.Next(slot).UTC(); !nextAfterSlot.IsZero() && nextAfterSlot.Before(now) {
-			slot = now.Truncate(time.Minute)
-		}
+	if nextRun.After(now) {
+		return nextRun, nil
+	}
 
-		concPolicy := policy.Spec.ConcurrencyPolicy
-		if concPolicy == "" {
-			concPolicy = v1alpha1.ForbidConcurrent
+	// Advance to the latest due slot <= now to avoid a catch-up storm after downtime.
+	slot := nextRun
+	for range maxScheduleSkipSteps {
+		candidate := sched.Next(slot).UTC()
+		if candidate.IsZero() || candidate.After(now) {
+			break
 		}
+		slot = candidate
+	}
+	if nextAfterSlot := sched.Next(slot).UTC(); !nextAfterSlot.IsZero() && nextAfterSlot.Before(now) {
+		slot = now.Truncate(time.Minute)
+	}
 
-		if concPolicy == v1alpha1.ForbidConcurrent && hasActiveRun {
-			log.Info("Skipping scheduled RecoveryRun because an active run already exists",
-				"policy", policy.Name, "slot", slot.Format(time.RFC3339))
-			policy.Status.LastScheduledTime = &metav1.Time{Time: slot}
-		} else {
-			runName := naming.CronRunName(policy.Name, slot)
-			newRun := &v1alpha1.RecoveryRun{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      runName,
-					Namespace: policy.Namespace,
-					Labels: map[string]string{
-						naming.LabelPolicy: policy.Name,
-					},
-				},
-				Spec: v1alpha1.RecoveryRunSpec{
-					PolicyRef: corev1.LocalObjectReference{
-						Name: policy.Name,
-					},
-				},
-			}
-			if err := r.Create(ctx, newRun); err != nil {
-				if !apierrors.IsAlreadyExists(err) {
-					log.Error(err, "Failed to create scheduled RecoveryRun", "policy", policy.Name, "run", runName)
-					return ctrl.Result{}, err
-				}
-			} else {
-				log.Info("Created scheduled RecoveryRun", "policy", policy.Name, "run", runName)
-			}
-			policy.Status.LastScheduledTime = &metav1.Time{Time: slot}
+	concPolicy := policy.Spec.ConcurrencyPolicy
+	if concPolicy == "" {
+		concPolicy = v1alpha1.ForbidConcurrent
+	}
+
+	if concPolicy == v1alpha1.ForbidConcurrent && hasActiveRun {
+		log.Info("Skipping scheduled RecoveryRun because an active run already exists",
+			"policy", policy.Name, "slot", slot.Format(time.RFC3339))
+		policy.Status.LastScheduledTime = &metav1.Time{Time: slot}
+		return sched.Next(slot).UTC(), nil
+	}
+
+	runName := naming.CronRunName(policy.Name, slot)
+	newRun := &v1alpha1.RecoveryRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      runName,
+			Namespace: policy.Namespace,
+			Labels: map[string]string{
+				naming.LabelPolicy: policy.Name,
+			},
+		},
+		Spec: v1alpha1.RecoveryRunSpec{
+			PolicyRef: corev1.LocalObjectReference{
+				Name: policy.Name,
+			},
+		},
+	}
+	if err := r.Create(ctx, newRun); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			log.Error(err, "Failed to create scheduled RecoveryRun", "policy", policy.Name, "run", runName)
+			return time.Time{}, err
 		}
-
-		nextScheduled = sched.Next(slot).UTC()
 	} else {
-		nextScheduled = nextRun
+		log.Info("Created scheduled RecoveryRun", "policy", policy.Name, "run", runName)
 	}
-
-	if err := r.updateStatusIfChanged(ctx, &policy, originalStatus); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	if nextScheduled.IsZero() {
-		return ctrl.Result{}, nil
-	}
-	requeueAfter := nextScheduled.Sub(now)
-	if requeueAfter < time.Second {
-		requeueAfter = time.Second
-	}
-	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	policy.Status.LastScheduledTime = &metav1.Time{Time: slot}
+	return sched.Next(slot).UTC(), nil
 }
 
 func (r *RecoveryPolicyReconciler) now() time.Time {
@@ -281,10 +289,10 @@ func syncLastDrill(policy *v1alpha1.RecoveryPolicy, runs []v1alpha1.RecoveryRun)
 	}
 	if latest.Status.Drill != nil {
 		if latest.Status.Drill.RTOSeconds != nil {
-			summary.RTOSeconds = ptr.To(*latest.Status.Drill.RTOSeconds)
+			summary.RTOSeconds = new(*latest.Status.Drill.RTOSeconds)
 		}
 		if latest.Status.Drill.RPOSeconds != nil {
-			summary.RPOSeconds = ptr.To(*latest.Status.Drill.RPOSeconds)
+			summary.RPOSeconds = new(*latest.Status.Drill.RPOSeconds)
 		}
 		if latest.Status.Drill.Message != "" {
 			summary.Message = latest.Status.Drill.Message
@@ -348,16 +356,14 @@ func runCompletedTime(run *v1alpha1.RecoveryRun) time.Time {
 }
 
 func sortRunsNewestFirst(runs []v1alpha1.RecoveryRun) {
-	sort.Slice(runs, func(i, j int) bool {
-		ti := runCompletedTime(&runs[i])
-		tj := runCompletedTime(&runs[j])
-		if !ti.Equal(tj) {
-			return ti.After(tj)
+	slices.SortFunc(runs, func(a, b v1alpha1.RecoveryRun) int {
+		if c := runCompletedTime(&b).Compare(runCompletedTime(&a)); c != 0 {
+			return c
 		}
-		if !runs[i].CreationTimestamp.Equal(&runs[j].CreationTimestamp) {
-			return runs[i].CreationTimestamp.After(runs[j].CreationTimestamp.Time)
+		if c := b.CreationTimestamp.Compare(a.CreationTimestamp.Time); c != 0 {
+			return c
 		}
-		return runs[i].Name > runs[j].Name
+		return cmp.Compare(b.Name, a.Name)
 	})
 }
 

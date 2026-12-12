@@ -1,10 +1,11 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -17,7 +18,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -300,7 +300,7 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 
 	run.Status.RecoveryCompletedAt = &metav1.Time{Time: now}
 	run.Status.Drill = &v1alpha1.DrillStatus{
-		RTOSeconds: ptr.To(rtoSeconds),
+		RTOSeconds: new(rtoSeconds),
 		RPOSeconds: rpoSeconds,
 	}
 
@@ -395,8 +395,8 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 	if run.Status.Drill == nil {
 		run.Status.Drill = &v1alpha1.DrillStatus{}
 	}
-	run.Status.Drill.AmcheckPassed = ptr.To(workerRes.AmcheckPassed)
-	run.Status.Drill.AssertionsPassed = ptr.To(workerRes.AssertionsPassed)
+	run.Status.Drill.AmcheckPassed = new(workerRes.AmcheckPassed)
+	run.Status.Drill.AssertionsPassed = new(workerRes.AssertionsPassed)
 
 	var rtoSec int64
 	if run.Status.Drill.RTOSeconds != nil {
@@ -708,16 +708,14 @@ func jobCompletionState(job *batchv1.Job) (complete bool, failed bool) {
 }
 
 func sortQueuedRuns(runs []v1alpha1.RecoveryRun) {
-	sort.Slice(runs, func(i, j int) bool {
-		qi := queuedTime(&runs[i])
-		qj := queuedTime(&runs[j])
-		if !qi.Equal(qj) {
-			return qi.Before(qj)
+	slices.SortFunc(runs, func(a, b v1alpha1.RecoveryRun) int {
+		if c := queuedTime(&a).Compare(queuedTime(&b)); c != 0 {
+			return c
 		}
-		if !runs[i].CreationTimestamp.Equal(&runs[j].CreationTimestamp) {
-			return runs[i].CreationTimestamp.Before(&runs[j].CreationTimestamp)
+		if c := a.CreationTimestamp.Compare(b.CreationTimestamp.Time); c != 0 {
+			return c
 		}
-		return runs[i].Name < runs[j].Name
+		return cmp.Compare(a.Name, b.Name)
 	})
 }
 

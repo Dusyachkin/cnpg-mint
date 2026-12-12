@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
@@ -38,6 +39,21 @@ func TestBuildVerifyJob(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
+	assertVerifyJobMeta(t, job, policy, run, jobName)
+	assertVerifyJobSecurityContext(t, job.Spec.Template.Spec, workerImage)
+	assertVerifyJobVolumes(t, job.Spec.Template.Spec, clusterName)
+	assertVerifyJobEnv(t, job.Spec.Template.Spec.Containers[0], clusterName)
+}
+
+func assertVerifyJobMeta(
+	t *testing.T,
+	job *batchv1.Job,
+	policy *v1alpha1.RecoveryPolicy,
+	run *v1alpha1.RecoveryRun,
+	jobName string,
+) {
+	t.Helper()
+
 	if job.Name != jobName {
 		t.Errorf("Job.Name = %q, want %q", job.Name, jobName)
 	}
@@ -56,12 +72,14 @@ func TestBuildVerifyJob(t *testing.T) {
 	if !reflect.DeepEqual(job.Spec.Template.Labels, wantLabels) {
 		t.Errorf("PodTemplate.Labels = %v, want %v", job.Spec.Template.Labels, wantLabels)
 	}
-
 	if job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 {
 		t.Errorf("BackoffLimit = %v, want 0", job.Spec.BackoffLimit)
 	}
+}
 
-	podSpec := job.Spec.Template.Spec
+func assertVerifyJobSecurityContext(t *testing.T, podSpec corev1.PodSpec, workerImage string) {
+	t.Helper()
+
 	if podSpec.RestartPolicy != corev1.RestartPolicyNever {
 		t.Errorf("RestartPolicy = %q, want Never", podSpec.RestartPolicy)
 	}
@@ -69,7 +87,6 @@ func TestBuildVerifyJob(t *testing.T) {
 		t.Errorf("AutomountServiceAccountToken = %v, want false", podSpec.AutomountServiceAccountToken)
 	}
 
-	// PodSecurityContext (PSS restricted).
 	psc := podSpec.SecurityContext
 	if psc == nil {
 		t.Fatalf("PodSecurityContext must not be nil")
@@ -90,7 +107,6 @@ func TestBuildVerifyJob(t *testing.T) {
 		t.Errorf("SeccompProfile = %+v, want RuntimeDefault", psc.SeccompProfile)
 	}
 
-	// Container security context (PSS restricted) & termination message.
 	if len(podSpec.Containers) != 1 {
 		t.Fatalf("len(Containers) = %d, want 1", len(podSpec.Containers))
 	}
@@ -116,8 +132,11 @@ func TestBuildVerifyJob(t *testing.T) {
 	if c.TerminationMessagePolicy != corev1.TerminationMessageReadFile {
 		t.Errorf("TerminationMessagePolicy = %q, want File", c.TerminationMessagePolicy)
 	}
+}
 
-	// Volumes & VolumeMounts.
+func assertVerifyJobVolumes(t *testing.T, podSpec corev1.PodSpec, clusterName string) {
+	t.Helper()
+
 	volByName := make(map[string]corev1.Volume, len(podSpec.Volumes))
 	for _, v := range podSpec.Volumes {
 		volByName[v.Name] = v
@@ -138,6 +157,7 @@ func TestBuildVerifyJob(t *testing.T) {
 		t.Errorf("pg-ca Items = %+v, want strictly %+v (no ca.key)", caVol.Secret.Items, wantItems)
 	}
 
+	c := podSpec.Containers[0]
 	mountByName := make(map[string]corev1.VolumeMount, len(c.VolumeMounts))
 	for _, m := range c.VolumeMounts {
 		mountByName[m.Name] = m
@@ -148,8 +168,11 @@ func TestBuildVerifyJob(t *testing.T) {
 	if m, ok := mountByName["pg-ca"]; !ok || m.MountPath != "/certs" || !m.ReadOnly {
 		t.Errorf("pg-ca mount = %+v, want /certs ReadOnly=true", m)
 	}
+}
 
-	// Env vars.
+func assertVerifyJobEnv(t *testing.T, c corev1.Container, clusterName string) {
+	t.Helper()
+
 	envByName := make(map[string]corev1.EnvVar, len(c.Env))
 	for _, e := range c.Env {
 		envByName[e.Name] = e
@@ -248,6 +271,7 @@ func TestBuildVerifyJob_Defaults(t *testing.T) {
 func TestBuildVerifyJob_Errors(t *testing.T) {
 	policy, run := basePolicyAndRun()
 
+	const testErrWorkerImage = "img"
 	cases := []struct {
 		name        string
 		policy      *v1alpha1.RecoveryPolicy
@@ -256,10 +280,10 @@ func TestBuildVerifyJob_Errors(t *testing.T) {
 		jobName     string
 		workerImage string
 	}{
-		{"nil policy", nil, run, "c1", "j1", "img"},
-		{"nil run", policy, nil, "c1", "j1", "img"},
-		{"empty clusterName", policy, run, "", "j1", "img"},
-		{"empty jobName", policy, run, "c1", "", "img"},
+		{"nil policy", nil, run, "c1", "j1", testErrWorkerImage},
+		{"nil run", policy, nil, "c1", "j1", testErrWorkerImage},
+		{"empty clusterName", policy, run, "", "j1", testErrWorkerImage},
+		{"empty jobName", policy, run, "c1", "", testErrWorkerImage},
 		{"empty workerImage", policy, run, "c1", "j1", ""},
 	}
 

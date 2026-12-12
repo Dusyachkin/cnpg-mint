@@ -11,7 +11,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -179,8 +178,8 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		policy := newTestPolicy(ns, "billing-db", "0 2 * * *")
 		policy.Spec.Suspend = true
 		policy.Spec.HistoryLimit = v1alpha1.HistoryLimitSpec{
-			Successful: ptr.To(int32(1)),
-			Failed:     ptr.To(int32(1)),
+			Successful: new(int32(1)),
+			Failed:     new(int32(1)),
 		}
 		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
 
@@ -218,10 +217,10 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		tFailOld := baseTime.Add(-15 * time.Minute)
 		tFailNew := baseTime.Add(-10 * time.Minute)
 
-		createRun("run-succ-old", v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, &tSuccOld, ptr.To(int64(25)), "Old ok")
-		createRun("run-succ-new", v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, &tSuccNew, ptr.To(int64(18)), "New ok")
+		createRun("run-succ-old", v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, &tSuccOld, new(int64(25)), "Old ok")
+		createRun("run-succ-new", v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, &tSuccNew, new(int64(18)), "New ok")
 		createRun("run-fail-old", v1alpha1.RecoveryRunPhaseFailed, &tFailOld, nil, "Old fail")
-		createRun("run-fail-new", v1alpha1.RecoveryRunPhaseFailed, &tFailNew, ptr.To(int64(40)), "Assertion failed")
+		createRun("run-fail-new", v1alpha1.RecoveryRunPhaseFailed, &tFailNew, new(int64(40)), "Assertion failed")
 		createRun("run-active", v1alpha1.RecoveryRunPhaseRestoring, nil, nil, "In progress")
 
 		reconciler := &RecoveryPolicyReconciler{
@@ -257,8 +256,8 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		// Set historyLimit to 0 for both succeeded and failed: all terminal runs must be pruned,
 		// LastDrill must remain intact, and the active run must not be touched.
 		updatedPolicy.Spec.HistoryLimit = v1alpha1.HistoryLimitSpec{
-			Successful: ptr.To(int32(0)),
-			Failed:     ptr.To(int32(0)),
+			Successful: new(int32(0)),
+			Failed:     new(int32(0)),
 		}
 		Expect(k8sClient.Update(ctx, &updatedPolicy)).To(Succeed())
 
