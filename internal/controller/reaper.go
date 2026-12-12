@@ -56,7 +56,6 @@ func (r *Reaper) Start(ctx context.Context) error {
 
 // ReapOnce performs a single timeout enforcement and orphan cleanup pass.
 func (r *Reaper) ReapOnce(ctx context.Context) error {
-	log := logf.FromContext(ctx).WithName("reaper")
 	now := r.now().UTC()
 
 	var baseOpts []client.ListOption
@@ -87,8 +86,28 @@ func (r *Reaper) ReapOnce(ctx context.Context) error {
 	}
 
 	// 1. Enforce timeouts on active (Queued/Restoring/Verifying) RecoveryRuns by transitioning to CleaningUp.
-	for i := range runList.Items {
-		run := &runList.Items[i]
+	if err := r.enforceTimeouts(ctx, runList.Items, policies, now); err != nil {
+		return err
+	}
+
+	// 2. Delete orphaned CNPG Clusters labeled with cnpg-mint.io/run.
+	if err := r.deleteOrphanedClusters(ctx, runs, baseOpts); err != nil {
+		return err
+	}
+
+	// 3. Delete orphaned verify Jobs labeled with cnpg-mint.io/run.
+	return r.deleteOrphanedJobs(ctx, runs, baseOpts)
+}
+
+func (r *Reaper) enforceTimeouts(
+	ctx context.Context,
+	runs []v1alpha1.RecoveryRun,
+	policies map[types.NamespacedName]*v1alpha1.RecoveryPolicy,
+	now time.Time,
+) error {
+	log := logf.FromContext(ctx).WithName("reaper")
+	for i := range runs {
+		run := &runs[i]
 		if !run.DeletionTimestamp.IsZero() {
 			continue
 		}
@@ -121,8 +140,15 @@ func (r *Reaper) ReapOnce(ctx context.Context) error {
 		}
 		log.Info("Transitioned timed-out RecoveryRun to CleaningUp", "run", run.Name, "reason", reason)
 	}
+	return nil
+}
 
-	// 2. Delete orphaned CNPG Clusters labeled with cnpg-mint.io/run.
+func (r *Reaper) deleteOrphanedClusters(
+	ctx context.Context,
+	runs map[types.NamespacedName]*v1alpha1.RecoveryRun,
+	baseOpts []client.ListOption,
+) error {
+	log := logf.FromContext(ctx).WithName("reaper")
 	clusterOpts := append([]client.ListOption{client.HasLabels{naming.LabelRun}}, baseOpts...)
 	var clusters cnpgv1.ClusterList
 	if err := r.Client.List(ctx, &clusters, clusterOpts...); err != nil {
@@ -134,17 +160,27 @@ func (r *Reaper) ReapOnce(ctx context.Context) error {
 			continue
 		}
 		runName := cluster.Labels[naming.LabelRun]
-		if orphan, err := r.isOrphan(ctx, runs, cluster.Namespace, runName); err != nil {
+		orphan, err := r.isOrphan(ctx, runs, cluster.Namespace, runName)
+		if err != nil {
 			return err
-		} else if orphan {
-			if err := r.Client.Delete(ctx, cluster); err != nil && !apierrors.IsNotFound(err) {
-				return err
-			}
-			log.Info("Deleted orphaned Cluster", "cluster", cluster.Name, "run", runName)
 		}
+		if !orphan {
+			continue
+		}
+		if err := r.Client.Delete(ctx, cluster); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		log.Info("Deleted orphaned Cluster", "cluster", cluster.Name, "run", runName)
 	}
+	return nil
+}
 
-	// 3. Delete orphaned verify Jobs labeled with cnpg-mint.io/run.
+func (r *Reaper) deleteOrphanedJobs(
+	ctx context.Context,
+	runs map[types.NamespacedName]*v1alpha1.RecoveryRun,
+	baseOpts []client.ListOption,
+) error {
+	log := logf.FromContext(ctx).WithName("reaper")
 	jobOpts := append([]client.ListOption{client.HasLabels{naming.LabelRun}}, baseOpts...)
 	var jobs batchv1.JobList
 	if err := r.Client.List(ctx, &jobs, jobOpts...); err != nil {
@@ -156,16 +192,18 @@ func (r *Reaper) ReapOnce(ctx context.Context) error {
 			continue
 		}
 		runName := job.Labels[naming.LabelRun]
-		if orphan, err := r.isOrphan(ctx, runs, job.Namespace, runName); err != nil {
+		orphan, err := r.isOrphan(ctx, runs, job.Namespace, runName)
+		if err != nil {
 			return err
-		} else if orphan {
-			if err := r.Client.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
-				return err
-			}
-			log.Info("Deleted orphaned Job", "job", job.Name, "run", runName)
 		}
+		if !orphan {
+			continue
+		}
+		if err := r.Client.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		log.Info("Deleted orphaned Job", "job", job.Name, "run", runName)
 	}
-
 	return nil
 }
 
@@ -225,6 +263,9 @@ func checkRunTimeout(run *v1alpha1.RecoveryRun, timeouts v1alpha1.TimeoutsSpec, 
 		if now.Sub(recoveryStartTime(run)) > timeouts.GetTotalTimeout() {
 			return "Total timeout exceeded"
 		}
+	case "", v1alpha1.RecoveryRunPhasePending, v1alpha1.RecoveryRunPhaseCleaningUp,
+		v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, v1alpha1.RecoveryRunPhaseFailed:
+		return ""
 	}
 	return ""
 }

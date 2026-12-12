@@ -110,7 +110,12 @@ func assertVerifyJobSecurityContext(t *testing.T, podSpec corev1.PodSpec, worker
 	if len(podSpec.Containers) != 1 {
 		t.Fatalf("len(Containers) = %d, want 1", len(podSpec.Containers))
 	}
-	c := podSpec.Containers[0]
+	assertVerifyContainerSecurityContext(t, podSpec.Containers[0], workerImage)
+}
+
+func assertVerifyContainerSecurityContext(t *testing.T, c corev1.Container, workerImage string) {
+	t.Helper()
+
 	if c.Image != workerImage {
 		t.Errorf("Container.Image = %q, want %q", c.Image, workerImage)
 	}

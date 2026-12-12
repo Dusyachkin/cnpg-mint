@@ -108,6 +108,8 @@ func (r *RecoveryRunReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return r.reconcileVerifying(ctx, &run, now)
 	case v1alpha1.RecoveryRunPhaseCleaningUp:
 		return r.reconcileCleaningUp(ctx, &run, now)
+	case v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, v1alpha1.RecoveryRunPhaseFailed:
+		return ctrl.Result{}, nil
 	default:
 		return r.transitionToCleaningUp(ctx, &run, v1alpha1.RecoveryRunPhaseFailed,
 			fmt.Sprintf("Unknown RecoveryRun phase %q", run.Status.Phase), now)
@@ -192,34 +194,11 @@ func (r *RecoveryRunReconciler) reconcileQueued(
 	}
 
 	// Use uncached APIReader to avoid race conditions when counting executing slots.
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
-	var runList v1alpha1.RecoveryRunList
-	if err := reader.List(ctx, &runList, client.InNamespace(run.Namespace)); err != nil {
+	ready, err := r.canStartFromQueue(ctx, run)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
-
-	executing := 0
-	var queued []v1alpha1.RecoveryRun
-	for i := range runList.Items {
-		item := runList.Items[i]
-		if item.Status.Phase.IsExecuting() {
-			executing++
-			continue
-		}
-		if item.Status.Phase == v1alpha1.RecoveryRunPhaseQueued && item.DeletionTimestamp.IsZero() {
-			queued = append(queued, item)
-		}
-	}
-
-	if executing >= r.maxConcurrent() {
-		return ctrl.Result{RequeueAfter: queuePollInterval}, nil
-	}
-
-	sortQueuedRuns(queued)
-	if len(queued) == 0 || queued[0].Name != run.Name {
+	if !ready {
 		return ctrl.Result{RequeueAfter: queuePollInterval}, nil
 	}
 
@@ -257,6 +236,37 @@ func (r *RecoveryRunReconciler) reconcileQueued(
 	}
 
 	return ctrl.Result{RequeueAfter: activePollInterval}, nil
+}
+
+func (r *RecoveryRunReconciler) canStartFromQueue(ctx context.Context, run *v1alpha1.RecoveryRun) (bool, error) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	var runList v1alpha1.RecoveryRunList
+	if err := reader.List(ctx, &runList, client.InNamespace(run.Namespace)); err != nil {
+		return false, err
+	}
+
+	executing := 0
+	var queued []v1alpha1.RecoveryRun
+	for i := range runList.Items {
+		item := runList.Items[i]
+		if item.Status.Phase.IsExecuting() {
+			executing++
+			continue
+		}
+		if item.Status.Phase == v1alpha1.RecoveryRunPhaseQueued && item.DeletionTimestamp.IsZero() {
+			queued = append(queued, item)
+		}
+	}
+
+	if executing >= r.maxConcurrent() {
+		return false, nil
+	}
+
+	sortQueuedRuns(queued)
+	return len(queued) > 0 && queued[0].Name == run.Name, nil
 }
 
 func (r *RecoveryRunReconciler) reconcileRestoring(
@@ -405,27 +415,7 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 	threshPassed, threshMsg := checkThresholds(policy.Spec.Verify, rtoSec, run.Status.Drill.RPOSeconds)
 
 	overallPassed := workerRes.Passed && threshPassed
-	var msg string
-	if overallPassed {
-		msg = workerRes.Message
-		if msg == "" {
-			msg = "Verification passed"
-		}
-	} else {
-		var parts []string
-		if !workerRes.Passed && workerRes.Message != "" {
-			parts = append(parts, workerRes.Message)
-		}
-		if !threshPassed && threshMsg != "" {
-			parts = append(parts, threshMsg)
-		}
-		if len(parts) == 0 {
-			msg = "Verification failed"
-		} else {
-			msg = strings.Join(parts, "; ")
-		}
-	}
-	msg = truncateUTF8(msg, maxStatusMsgBytes)
+	msg := truncateUTF8(formatVerifyMessage(overallPassed, workerRes, threshPassed, threshMsg), maxStatusMsgBytes)
 
 	run.Status.Drill.Passed = overallPassed
 	run.Status.Drill.Message = msg
@@ -435,6 +425,27 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 		terminalPhase = v1alpha1.RecoveryRunPhaseFailed
 	}
 	return r.transitionToCleaningUp(ctx, run, terminalPhase, msg, now)
+}
+
+func formatVerifyMessage(overallPassed bool, workerRes worker.Result, threshPassed bool, threshMsg string) string {
+	if overallPassed {
+		if workerRes.Message != "" {
+			return workerRes.Message
+		}
+		return "Verification passed"
+	}
+
+	var parts []string
+	if !workerRes.Passed && workerRes.Message != "" {
+		parts = append(parts, workerRes.Message)
+	}
+	if !threshPassed && threshMsg != "" {
+		parts = append(parts, threshMsg)
+	}
+	if len(parts) == 0 {
+		return "Verification failed"
+	}
+	return strings.Join(parts, "; ")
 }
 
 func (r *RecoveryRunReconciler) reconcileCleaningUp(
@@ -448,35 +459,14 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 	clusterGone := true
 
 	if run.Status.ClusterName != "" {
-		jobName := naming.VerifyJobName(run.Status.ClusterName)
-		var job batchv1.Job
-		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: jobName}, &job); err != nil {
-			if !apierrors.IsNotFound(err) {
-				return ctrl.Result{}, err
-			}
-		} else {
-			jobGone = false
-			if job.DeletionTimestamp.IsZero() {
-				if err := r.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
-					return ctrl.Result{}, err
-				}
-				log.Info("Deleted verify Job", "job", jobName, "run", run.Name)
-			}
+		var err error
+		jobGone, err = r.ensureVerifyJobDeleted(ctx, run)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
-
-		var cluster cnpgv1.Cluster
-		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.ClusterName}, &cluster); err != nil {
-			if !apierrors.IsNotFound(err) {
-				return ctrl.Result{}, err
-			}
-		} else {
-			clusterGone = false
-			if cluster.DeletionTimestamp.IsZero() {
-				if err := r.Delete(ctx, &cluster); err != nil && !apierrors.IsNotFound(err) {
-					return ctrl.Result{}, err
-				}
-				log.Info("Deleted quarantine Cluster", "cluster", run.Status.ClusterName, "run", run.Name)
-			}
+		clusterGone, err = r.ensureClusterDeleted(ctx, run)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 
@@ -516,6 +506,43 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 
 	log.Info("Completed RecoveryRun", "run", run.Name, "policy", run.Spec.PolicyRef.Name, "phase", terminalPhase)
 	return ctrl.Result{}, nil
+}
+
+func (r *RecoveryRunReconciler) ensureVerifyJobDeleted(ctx context.Context, run *v1alpha1.RecoveryRun) (bool, error) {
+	log := logf.FromContext(ctx)
+	jobName := naming.VerifyJobName(run.Status.ClusterName)
+	var job batchv1.Job
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: jobName}, &job); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	if job.DeletionTimestamp.IsZero() {
+		if err := r.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		log.Info("Deleted verify Job", "job", jobName, "run", run.Name)
+	}
+	return false, nil
+}
+
+func (r *RecoveryRunReconciler) ensureClusterDeleted(ctx context.Context, run *v1alpha1.RecoveryRun) (bool, error) {
+	log := logf.FromContext(ctx)
+	var cluster cnpgv1.Cluster
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.ClusterName}, &cluster); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	if cluster.DeletionTimestamp.IsZero() {
+		if err := r.Delete(ctx, &cluster); err != nil && !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		log.Info("Deleted quarantine Cluster", "cluster", run.Status.ClusterName, "run", run.Name)
+	}
+	return false, nil
 }
 
 func (r *RecoveryRunReconciler) transitionToCleaningUp(

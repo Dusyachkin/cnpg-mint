@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -17,7 +17,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	cnpgmintiov1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
-	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
 	// +kubebuilder:scaffold:imports
 )
 

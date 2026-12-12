@@ -320,6 +320,10 @@ func (r *RecoveryPolicyReconciler) pruneHistory(
 			succeeded = append(succeeded, run)
 		case v1alpha1.RecoveryRunPhaseFailed:
 			failed = append(failed, run)
+		case "", v1alpha1.RecoveryRunPhasePending, v1alpha1.RecoveryRunPhaseQueued,
+			v1alpha1.RecoveryRunPhaseRestoring, v1alpha1.RecoveryRunPhaseVerifying,
+			v1alpha1.RecoveryRunPhaseCleaningUp:
+			// Active runs are never pruned.
 		}
 	}
 

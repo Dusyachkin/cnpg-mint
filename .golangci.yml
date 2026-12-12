@@ -4,10 +4,13 @@ run:
 linters:
   default: none
   enable:
+    - bodyclose
     - copyloopvar
     - depguard
     - dupl
     - errcheck
+    - errorlint
+    - exhaustive
     - ginkgolinter
     - goconst
     - gocyclo
@@ -17,6 +20,7 @@ linters:
     - modernize
     - misspell
     - nakedret
+    - nilerr
     - prealloc
     - revive
     - staticcheck
@@ -35,6 +39,8 @@ linters:
           deny:
             - pkg: sort
               desc: Should be replaced with slices package
+    gocyclo:
+      min-complexity: 20
     revive:
       rules:
         - name: comment-spacings
@@ -49,9 +55,11 @@ linters:
           - lll
         path: api/*
       - linters:
-          - dupl
           - lll
         path: internal/*
+      - linters:
+          - dupl
+        path: _test\.go$
     paths:
       - third_party$
       - builtin$
@@ -60,6 +68,10 @@ formatters:
   enable:
     - gofmt
     - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/Dusyachkin/cnpg-mint
   exclusions:
     generated: lax
     paths:
