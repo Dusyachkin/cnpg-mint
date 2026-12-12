@@ -4,12 +4,19 @@ import (
 	"reflect"
 	"testing"
 
+	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+)
+
+const (
+	testWALLevelLogical = "logical"
+	testExtLibPath      = "/lib"
+	testBackupBucket    = "pg-backups-ro"
 )
 
 func basePolicyAndRun() (*v1alpha1.RecoveryPolicy, *v1alpha1.RecoveryRun) {
@@ -45,7 +52,7 @@ func basePolicyAndRun() (*v1alpha1.RecoveryPolicy, *v1alpha1.RecoveryRun) {
 				},
 				SharedPreloadLibraries: []string{"pg_stat_statements", "pgaudit"},
 				PostgreSQLParameters: map[string]string{
-					"wal_level":       "logical",
+					"wal_level":       testWALLevelLogical,
 					"max_wal_senders": "16",
 					"shared_buffers":  "1GB",
 				},
@@ -54,8 +61,8 @@ func basePolicyAndRun() (*v1alpha1.RecoveryPolicy, *v1alpha1.RecoveryRun) {
 						Name:                 "postgis",
 						Image:                "ghcr.io/example/postgis-ext:3.5",
 						ExtensionControlPath: []string{"/share"},
-						DynamicLibraryPath:   []string{"/lib"},
-						LdLibraryPath:        []string{"/lib", "/usr/lib"},
+						DynamicLibraryPath:   []string{testExtLibPath},
+						LdLibraryPath:        []string{testExtLibPath, "/usr/lib"},
 					},
 				},
 			},
@@ -83,8 +90,32 @@ func TestBuildQuarantineCluster_BarmanObjectStore(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if cluster.Name != "mint-prod-orders-abc123" {
-		t.Errorf("Name = %q, want %q", cluster.Name, "mint-prod-orders-abc123")
+	assertClusterMetaAndStorage(t, cluster, policy, run, "mint-prod-orders-abc123")
+	assertClusterPostgresConfig(t, cluster)
+	assertClusterBootstrapAndBarmanSource(t, cluster)
+
+	// Mutating policy maps after build must not affect cluster.
+	policy.Spec.Recovery.PostgreSQLParameters["wal_level"] = "minimal"
+	policy.Spec.Recovery.NodeSelector["workload"] = "mutated"
+	if cluster.Spec.PostgresConfiguration.Parameters["wal_level"] != testWALLevelLogical {
+		t.Errorf("cluster parameters were mutated via policy")
+	}
+	if cluster.Spec.Affinity.NodeSelector["workload"] != "dr-drill" {
+		t.Errorf("cluster nodeSelector was mutated via policy")
+	}
+}
+
+func assertClusterMetaAndStorage(
+	t *testing.T,
+	cluster *cnpgv1.Cluster,
+	policy *v1alpha1.RecoveryPolicy,
+	run *v1alpha1.RecoveryRun,
+	wantName string,
+) {
+	t.Helper()
+
+	if cluster.Name != wantName {
+		t.Errorf("Name = %q, want %q", cluster.Name, wantName)
 	}
 	if cluster.Namespace != run.Namespace {
 		t.Errorf("Namespace = %q, want %q", cluster.Namespace, run.Namespace)
@@ -96,7 +127,6 @@ func TestBuildQuarantineCluster_BarmanObjectStore(t *testing.T) {
 	if !reflect.DeepEqual(cluster.Labels, wantLabels) {
 		t.Errorf("Labels = %v, want %v", cluster.Labels, wantLabels)
 	}
-
 	if cluster.Spec.Instances != 1 {
 		t.Errorf("Instances = %d, want 1", cluster.Spec.Instances)
 	}
@@ -109,8 +139,6 @@ func TestBuildQuarantineCluster_BarmanObjectStore(t *testing.T) {
 	if cluster.Spec.EnableSuperuserAccess == nil || *cluster.Spec.EnableSuperuserAccess != true {
 		t.Errorf("EnableSuperuserAccess = %v, want true", cluster.Spec.EnableSuperuserAccess)
 	}
-
-	// Storage must not configure WalStorage.
 	if cluster.Spec.StorageConfiguration.Size != "50Gi" {
 		t.Errorf("StorageConfiguration.Size = %q, want 50Gi", cluster.Spec.StorageConfiguration.Size)
 	}
@@ -120,18 +148,19 @@ func TestBuildQuarantineCluster_BarmanObjectStore(t *testing.T) {
 	if cluster.Spec.WalStorage != nil {
 		t.Errorf("WalStorage must be nil, got %+v", cluster.Spec.WalStorage)
 	}
-
-	// Resources & NodeSelector.
 	if !reflect.DeepEqual(cluster.Spec.Resources, policy.Spec.Recovery.Resources) {
 		t.Errorf("Resources = %+v, want %+v", cluster.Spec.Resources, policy.Spec.Recovery.Resources)
 	}
 	if !reflect.DeepEqual(cluster.Spec.Affinity.NodeSelector, policy.Spec.Recovery.NodeSelector) {
 		t.Errorf("Affinity.NodeSelector = %v, want %v", cluster.Spec.Affinity.NodeSelector, policy.Spec.Recovery.NodeSelector)
 	}
+}
 
-	// PostgreSQL parameters must preserve wal_level and max_wal_senders untouched.
-	if cluster.Spec.PostgresConfiguration.Parameters["wal_level"] != "logical" {
-		t.Errorf("wal_level = %q, want logical", cluster.Spec.PostgresConfiguration.Parameters["wal_level"])
+func assertClusterPostgresConfig(t *testing.T, cluster *cnpgv1.Cluster) {
+	t.Helper()
+
+	if cluster.Spec.PostgresConfiguration.Parameters["wal_level"] != testWALLevelLogical {
+		t.Errorf("wal_level = %q, want %s", cluster.Spec.PostgresConfiguration.Parameters["wal_level"], testWALLevelLogical)
 	}
 	if cluster.Spec.PostgresConfiguration.Parameters["max_wal_senders"] != "16" {
 		t.Errorf("max_wal_senders = %q, want 16", cluster.Spec.PostgresConfiguration.Parameters["max_wal_senders"])
@@ -139,8 +168,6 @@ func TestBuildQuarantineCluster_BarmanObjectStore(t *testing.T) {
 	if !reflect.DeepEqual(cluster.Spec.PostgresConfiguration.AdditionalLibraries, []string{"pg_stat_statements", "pgaudit"}) {
 		t.Errorf("AdditionalLibraries = %v, want [pg_stat_statements pgaudit]", cluster.Spec.PostgresConfiguration.AdditionalLibraries)
 	}
-
-	// Extensions mapping.
 	if len(cluster.Spec.PostgresConfiguration.Extensions) != 1 {
 		t.Fatalf("len(Extensions) = %d, want 1", len(cluster.Spec.PostgresConfiguration.Extensions))
 	}
@@ -149,12 +176,15 @@ func TestBuildQuarantineCluster_BarmanObjectStore(t *testing.T) {
 		t.Errorf("Extension = %+v, unexpected name/image", ext)
 	}
 	if !reflect.DeepEqual(ext.ExtensionControlPath, []string{"/share"}) ||
-		!reflect.DeepEqual(ext.DynamicLibraryPath, []string{"/lib"}) ||
-		!reflect.DeepEqual(ext.LdLibraryPath, []string{"/lib", "/usr/lib"}) {
+		!reflect.DeepEqual(ext.DynamicLibraryPath, []string{testExtLibPath}) ||
+		!reflect.DeepEqual(ext.LdLibraryPath, []string{testExtLibPath, "/usr/lib"}) {
 		t.Errorf("Extension paths = %+v, unexpected", ext)
 	}
+}
 
-	// Bootstrap recovery.
+func assertClusterBootstrapAndBarmanSource(t *testing.T, cluster *cnpgv1.Cluster) {
+	t.Helper()
+
 	if cluster.Spec.Bootstrap == nil || cluster.Spec.Bootstrap.Recovery == nil {
 		t.Fatalf("Bootstrap.Recovery must be set")
 	}
@@ -164,8 +194,6 @@ func TestBuildQuarantineCluster_BarmanObjectStore(t *testing.T) {
 	if cluster.Spec.Bootstrap.Recovery.RecoveryTarget != nil {
 		t.Errorf("Bootstrap.Recovery.RecoveryTarget = %+v, want nil", cluster.Spec.Bootstrap.Recovery.RecoveryTarget)
 	}
-
-	// ExternalClusters: barman-cloud plugin without isWALArchiver.
 	if len(cluster.Spec.ExternalClusters) != 1 {
 		t.Fatalf("len(ExternalClusters) = %d, want 1", len(cluster.Spec.ExternalClusters))
 	}
@@ -189,23 +217,11 @@ func TestBuildQuarantineCluster_BarmanObjectStore(t *testing.T) {
 	if !reflect.DeepEqual(ec.PluginConfiguration.Parameters, wantParams) {
 		t.Errorf("Plugin.Parameters = %v, want %v", ec.PluginConfiguration.Parameters, wantParams)
 	}
-
-	// Quarantine cluster MUST NOT configure Cluster.Spec.Plugins or Cluster.Spec.Backup.
 	if len(cluster.Spec.Plugins) != 0 {
 		t.Errorf("Cluster.Spec.Plugins must be empty, got %+v", cluster.Spec.Plugins)
 	}
 	if cluster.Spec.Backup != nil {
 		t.Errorf("Cluster.Spec.Backup must be nil, got %+v", cluster.Spec.Backup)
-	}
-
-	// Mutating policy maps after build must not affect cluster.
-	policy.Spec.Recovery.PostgreSQLParameters["wal_level"] = "minimal"
-	policy.Spec.Recovery.NodeSelector["workload"] = "mutated"
-	if cluster.Spec.PostgresConfiguration.Parameters["wal_level"] != "logical" {
-		t.Errorf("cluster parameters were mutated via policy")
-	}
-	if cluster.Spec.Affinity.NodeSelector["workload"] != "dr-drill" {
-		t.Errorf("cluster nodeSelector was mutated via policy")
 	}
 }
 
@@ -215,7 +231,7 @@ func TestBuildQuarantineCluster_PluginSourceAndRecoveryTarget(t *testing.T) {
 		Plugin: &v1alpha1.CNPGPluginSource{
 			Name: "custom-backup.example.io",
 			Parameters: map[string]string{
-				"bucket": "pg-backups-ro",
+				"bucket": testBackupBucket,
 				"prefix": "prod",
 			},
 		},
@@ -248,13 +264,13 @@ func TestBuildQuarantineCluster_PluginSourceAndRecoveryTarget(t *testing.T) {
 	if plugin.IsWALArchiver != nil {
 		t.Errorf("Plugin.IsWALArchiver must be nil, got %v", *plugin.IsWALArchiver)
 	}
-	if !reflect.DeepEqual(plugin.Parameters, map[string]string{"bucket": "pg-backups-ro", "prefix": "prod"}) {
+	if !reflect.DeepEqual(plugin.Parameters, map[string]string{"bucket": testBackupBucket, "prefix": "prod"}) {
 		t.Errorf("Plugin.Parameters = %v", plugin.Parameters)
 	}
 
 	// Ensure Parameters map was copied.
 	policy.Spec.Source.Plugin.Parameters["bucket"] = "mutated"
-	if plugin.Parameters["bucket"] != "pg-backups-ro" {
+	if plugin.Parameters["bucket"] != testBackupBucket {
 		t.Errorf("Plugin.Parameters was not deep-copied")
 	}
 

@@ -46,7 +46,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 			APIReader:     k8sClient,
 			Scheme:        k8sClient.Scheme(),
 			MaxConcurrent: 1,
-			WorkerImage:   "ghcr.io/dusyachkin/cnpg-mint-worker:test",
+			WorkerImage:   testWorkerImage,
 			Clock:         func() time.Time { return now },
 		}
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
@@ -136,7 +136,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 				Containers: []corev1.Container{
 					{
 						Name:  verifyContainerName,
-						Image: "ghcr.io/dusyachkin/cnpg-mint-worker:test",
+						Image: testWorkerImage,
 					},
 				},
 			},

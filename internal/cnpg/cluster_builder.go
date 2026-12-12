@@ -8,7 +8,6 @@ import (
 	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 )
@@ -54,7 +53,7 @@ func BuildQuarantineCluster(
 		Size: policy.Spec.Recovery.StorageSize.String(),
 	}
 	if policy.Spec.Recovery.StorageClassName != nil {
-		storageCfg.StorageClass = ptr.To(*policy.Spec.Recovery.StorageClassName)
+		storageCfg.StorageClass = new(*policy.Spec.Recovery.StorageClassName)
 	}
 
 	pgCfg := cnpgv1.PostgresConfiguration{}
@@ -96,8 +95,8 @@ func BuildQuarantineCluster(
 		Spec: cnpgv1.ClusterSpec{
 			Instances:             1,
 			ImageName:             policy.Spec.Recovery.ImageName,
-			EnablePDB:             ptr.To(false),
-			EnableSuperuserAccess: ptr.To(true),
+			EnablePDB:             new(false),
+			EnableSuperuserAccess: new(true),
 			StorageConfiguration:  storageCfg,
 			Resources:             *policy.Spec.Recovery.Resources.DeepCopy(),
 			Affinity:              affinity,
@@ -170,7 +169,7 @@ func buildRecoveryTarget(rt *v1alpha1.RecoveryTargetSpec) *cnpgv1.RecoveryTarget
 		TargetTLI:  rt.TargetTLI,
 	}
 	if rt.Exclusive != nil {
-		target.Exclusive = ptr.To(*rt.Exclusive)
+		target.Exclusive = new(*rt.Exclusive)
 	}
 	return target
 }

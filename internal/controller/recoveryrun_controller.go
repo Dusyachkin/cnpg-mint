@@ -1,10 +1,11 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -708,16 +709,14 @@ func jobCompletionState(job *batchv1.Job) (complete bool, failed bool) {
 }
 
 func sortQueuedRuns(runs []v1alpha1.RecoveryRun) {
-	sort.Slice(runs, func(i, j int) bool {
-		qi := queuedTime(&runs[i])
-		qj := queuedTime(&runs[j])
-		if !qi.Equal(qj) {
-			return qi.Before(qj)
+	slices.SortFunc(runs, func(a, b v1alpha1.RecoveryRun) int {
+		if c := queuedTime(&a).Compare(queuedTime(&b)); c != 0 {
+			return c
 		}
-		if !runs[i].CreationTimestamp.Equal(&runs[j].CreationTimestamp) {
-			return runs[i].CreationTimestamp.Before(&runs[j].CreationTimestamp)
+		if c := a.CreationTimestamp.Time.Compare(b.CreationTimestamp.Time); c != 0 {
+			return c
 		}
-		return runs[i].Name < runs[j].Name
+		return cmp.Compare(a.Name, b.Name)
 	})
 }
 
