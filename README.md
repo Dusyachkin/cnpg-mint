@@ -2,11 +2,39 @@
 
 [![Lint](https://github.com/Dusyachkin/cnpg-mint/actions/workflows/lint.yml/badge.svg)](https://github.com/Dusyachkin/cnpg-mint/actions/workflows/lint.yml)
 [![Tests](https://github.com/Dusyachkin/cnpg-mint/actions/workflows/test.yml/badge.svg)](https://github.com/Dusyachkin/cnpg-mint/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/Dusyachkin/cnpg-mint)](https://github.com/Dusyachkin/cnpg-mint/releases/latest)
+[![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/cnpg-mint)](https://artifacthub.io/packages/helm/cnpg-mint/cnpg-mint)
+[![Go Report Card](https://goreportcard.com/badge/github.com/Dusyachkin/cnpg-mint)](https://goreportcard.com/report/github.com/Dusyachkin/cnpg-mint)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 **cnpg-mint** is a Kubernetes operator for automated disaster recovery (DR) verification of [CloudNativePG](https://cloudnative-pg.io/) backups.
 
 It continuously restores your PostgreSQL backups into an isolated quarantine namespace, runs structural corruption checks (`pg_amcheck`) and read-only SQL assertions, measures real **RTO** and **RPO**, exports Prometheus metrics, and cleans up every ephemeral resource automatically.
+
+## Why cnpg-mint?
+
+Taking continuous backups does not prove you can recover from them. Silent WAL archive gaps, expired credentials, corrupted B-tree indexes, or broken plugin configs often surface only during an actual outage.
+
+Instead of brittle ad-hoc cron scripts, **cnpg-mint** turns DR drills into a declarative, isolated Kubernetes loop:
+
+- **Native CNPG-I support**: built for modern CloudNativePG recovery via `plugin-barman-cloud` (`ObjectStore`) and generic CNPG-I external cluster plugins.
+- **Real verification, not just pod readiness**: runs `pg_amcheck` for structural B-tree/heap integrity plus fail-closed read-only SQL assertions.
+- **Quarantine defense-in-depth**: strictly namespace-scoped RBAC (no `ClusterRole` on `Secret`), Pod Security Standards `restricted`, and an optional default-deny `NetworkPolicy` bundle where worker Jobs have zero egress to S3 or the Kubernetes API server.
+- **Fleet-safe scheduling**: serialized concurrency queue (`--max-concurrent`), phase/total timeouts, and a Reaper that cleans up orphaned clusters and Jobs.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Policy["RecoveryPolicy (cron schedule)"] --> Manager["cnpg-mint controller-manager\n(Queue + State Machine + Reaper)"]
+    Manager --> Run["RecoveryRun\nPending -> Queued -> Restoring -> Verifying -> CleaningUp"]
+    Run --> EphemeralPG["Ephemeral CNPG Cluster\n(Quarantine Namespace)"]
+    ObjStore[("Read-only ObjectStore\n(S3 / CNPG-I)")] -. "WAL + Base Backup" .-> EphemeralPG
+    Manager -. "Parse PG recovery logs\n(RTO & technical RPO)" .-> EphemeralPG
+    Manager --> Worker["cnpg-mint-worker Job\n(Zero egress to S3 / K8s API)"]
+    Worker -- "pg_amcheck + READ ONLY SQL" --> EphemeralPG
+    Manager --> Metrics["Prometheus /metrics\n(Drill status, RTO, RPO)"]
+```
 
 ## Features
 
@@ -53,7 +81,7 @@ helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
   --set 'quarantineNetworkPolicies.objectStore.cidrs[0]=203.0.113.20/32'
 ```
 
-See [charts/cnpg-mint/values.yaml](charts/cnpg-mint/values.yaml) for all configuration options.
+See [charts/cnpg-mint/README.md](charts/cnpg-mint/README.md) and [charts/cnpg-mint/values.yaml](charts/cnpg-mint/values.yaml) for all configuration options.
 
 ### Static YAML manifest
 
@@ -128,7 +156,7 @@ EOF
 kubectl -n cnpg-mint-quarantine get recoverypolicies,recoveryruns
 ```
 
-## Prometheus Metrics
+## Prometheus Metrics & Alerting
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
@@ -136,7 +164,13 @@ kubectl -n cnpg-mint-quarantine get recoverypolicies,recoveryruns
 | `cnpg_mint_drill_last_success_timestamp_seconds` | Gauge | `policy`, `namespace` | Unix timestamp of the last successful DR drill |
 | `cnpg_mint_drill_rto_seconds` | Gauge | `policy`, `namespace` | Measured Recovery Time Objective in seconds |
 | `cnpg_mint_drill_rpo_seconds` | Gauge | `policy`, `namespace` | Measured technical Recovery Point Objective in seconds |
-| `cnpg_mint_runs_total` | Counter | `policy`, `phase`, `result` | Total completed `RecoveryRun` transitions |
+| `cnpg_mint_runs_total` | Counter | `policy`, `phase`, `result` | Total completed `RecoveryRun` transitions (`succeeded` / `failed`) |
+
+A ready-to-use Prometheus Operator `PrometheusRule` example (alerting on failed drills, stale successful drills, and repeated run failures) is provided in [examples/monitoring/prometheusrule.yaml](examples/monitoring/prometheusrule.yaml):
+
+```bash
+kubectl apply -f examples/monitoring/prometheusrule.yaml
+```
 
 ## Development
 
@@ -146,6 +180,8 @@ make lint             # Run golangci-lint
 make helm-lint        # Sync CRDs into Helm chart and run helm lint
 make build-installer  # Render dist/install.yaml locally
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development workflow and PR guidelines, and [SECURITY.md](SECURITY.md) for our security policy and vulnerability reporting process.
 
 ### Releasing
 

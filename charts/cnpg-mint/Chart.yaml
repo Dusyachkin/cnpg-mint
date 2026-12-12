@@ -2,8 +2,9 @@ apiVersion: v2
 name: cnpg-mint
 description: Automated disaster recovery verification operator for CloudNativePG
 type: application
-version: 0.1.0
-appVersion: "v0.1.0"
+version: 0.1.1
+appVersion: "v0.1.1"
+kubeVersion: ">=1.28.0-0"
 home: https://github.com/Dusyachkin/cnpg-mint
 sources:
   - https://github.com/Dusyachkin/cnpg-mint
@@ -15,6 +16,41 @@ keywords:
   - cnpg
   - disaster-recovery
   - backup-verification
+  - pg-amcheck
+  - prometheus
 maintainers:
   - name: Dusyachkin
     url: https://github.com/Dusyachkin
+annotations:
+  artifacthub.io/category: database
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/operator: "true"
+  artifacthub.io/alternativeName: cnpg-backup-verification
+  artifacthub.io/crds: |
+    - kind: RecoveryPolicy
+      version: v1alpha1
+      name: recoverypolicies.cnpg-mint.io
+      displayName: Recovery Policy
+      description: Declares scheduled or on-demand CloudNativePG DR verification drills, verification checks, and RTO/RPO thresholds.
+    - kind: RecoveryRun
+      version: v1alpha1
+      name: recoveryruns.cnpg-mint.io
+      displayName: Recovery Run
+      description: Tracks a single ephemeral restore, verification (pg_amcheck + SQL assertions), and cleanup lifecycle.
+  artifacthub.io/images: |
+    - name: cnpg-mint
+      image: ghcr.io/dusyachkin/cnpg-mint:v0.1.1
+    - name: cnpg-mint-worker
+      image: ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.1
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://github.com/Dusyachkin/cnpg-mint#readme
+    - name: Support & Discussions
+      url: https://github.com/Dusyachkin/cnpg-mint/discussions
+    - name: Security Policy
+      url: https://github.com/Dusyachkin/cnpg-mint/blob/main/SECURITY.md
+  artifacthub.io/changes: |
+    - kind: added
+      description: Artifact Hub metadata, chart README, and values.schema.json validation
+    - kind: added
+      description: Automated CloudNativePG DR verification operator with pg_amcheck, read-only SQL assertions, RTO/RPO metrics, and quarantine NetworkPolicies

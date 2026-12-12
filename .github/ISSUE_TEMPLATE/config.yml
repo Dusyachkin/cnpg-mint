@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Questions & Ideas)
+    url: https://github.com/Dusyachkin/cnpg-mint/discussions
+    about: Ask questions, share DR setups, or discuss roadmap ideas with the community.
+  - name: Security Advisories
+    url: https://github.com/Dusyachkin/cnpg-mint/security/advisories/new
+    about: Report security vulnerabilities privately.
