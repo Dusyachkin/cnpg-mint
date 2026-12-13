@@ -42,7 +42,7 @@ helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
 Helm installs manifests from `crds/` only on initial `helm install` and **does not** upgrade or patch existing CustomResourceDefinitions during `helm upgrade`. Before running `helm upgrade` to a newer `v1alpha1` release, apply the updated CRDs with Server-Side Apply:
 
 ```bash
-helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.1.2 \
+helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.1.3 \
   | kubectl apply --server-side --force-conflicts -f -
 ```
 
@@ -94,7 +94,7 @@ spec:
   sources:
     - repoURL: ghcr.io/dusyachkin/charts
       chart: cnpg-mint
-      targetRevision: 0.1.2 # Pin to the target chart version
+      targetRevision: 0.1.3 # Pin to the target chart version
       helm:
         releaseName: cnpg-mint
         valueFiles:
