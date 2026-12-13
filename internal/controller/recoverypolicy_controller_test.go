@@ -349,4 +349,26 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		posPolicy.Spec.Recovery.RetainFailedFor = &metav1.Duration{Duration: time.Hour}
 		Expect(k8sClient.Create(ctx, posPolicy)).To(Succeed())
 	})
+
+	It("requeues quietly without error on 409 Conflict during status update", func() {
+		ns := createTestNamespace("policy-status-conflict")
+		policy := newTestPolicy(ns, "conflict-policy", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		conflictClient := &conflictInjectingClient{
+			Client:                k8sClient,
+			statusUpdateConflicts: 1,
+		}
+		reconciler := &RecoveryPolicyReconciler{
+			Client: conflictClient,
+			Scheme: k8sClient.Scheme(),
+			Clock:  func() time.Time { return time.Date(2026, 6, 1, 1, 0, 0, 0, time.UTC) },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: policy.Name}}
+
+		res, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(conflictClient.statusUpdateConflicts).To(Equal(0))
+	})
 })

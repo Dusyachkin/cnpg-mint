@@ -260,6 +260,8 @@ func TestHelmChart_ServiceMonitorAndPrometheusRule(t *testing.T) {
 			`{{ $value | printf "%.0f" }}`,
 			"> 1209600",
 			"more than 1209600 seconds",
+			"CNPG DR verification runs failed in the last 24h ({{ $labels.policy_namespace }}/{{ $labels.policy }})",
+			"RecoveryPolicy {{ $labels.policy }} in namespace {{ $labels.policy_namespace }} recorded",
 		} {
 			if !strings.Contains(rendered, want) {
 				t.Errorf("rendered PrometheusRule missing %q", want)

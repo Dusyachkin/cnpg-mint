@@ -2,6 +2,7 @@ package rpo
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"regexp"
@@ -15,6 +16,9 @@ const (
 )
 
 var (
+	lastTxMarker           = []byte("last completed transaction was at log time")
+	recoveryStoppingMarker = []byte("recovery stopping")
+
 	// Primary pattern emitted by PostgreSQL xlogrecovery.c at the end of archive recovery.
 	lastTxRe = regexp.MustCompile(`last completed transaction was at log time\s+([^\r\n]+)`)
 
@@ -72,23 +76,33 @@ func ParseRecoveryTimestamp(logs io.Reader) (time.Time, bool, error) {
 			continue
 		}
 
+		hasLastTx := bytes.Contains(line, lastTxMarker)
+		hasStopping := bytes.Contains(line, recoveryStoppingMarker)
+		if !hasLastTx && !hasStopping {
+			continue
+		}
+
 		msg := extractMessage(line)
 		if msg == "" {
 			continue
 		}
 
-		if m := lastTxRe.FindStringSubmatch(msg); len(m) == 2 {
-			if ts, ok := parsePGTimestamp(m[1]); ok {
-				primaryTS = ts
-				primaryFound = true
-				continue
+		if hasLastTx {
+			if m := lastTxRe.FindStringSubmatch(msg); len(m) == 2 {
+				if ts, ok := parsePGTimestamp(m[1]); ok {
+					primaryTS = ts
+					primaryFound = true
+					continue
+				}
 			}
 		}
 
-		if m := recoveryStoppingRe.FindStringSubmatch(msg); len(m) == 2 {
-			if ts, ok := parsePGTimestamp(m[1]); ok {
-				fallbackTS = ts
-				fallbackFound = true
+		if hasStopping {
+			if m := recoveryStoppingRe.FindStringSubmatch(msg); len(m) == 2 {
+				if ts, ok := parsePGTimestamp(m[1]); ok {
+					fallbackTS = ts
+					fallbackFound = true
+				}
 			}
 		}
 	}

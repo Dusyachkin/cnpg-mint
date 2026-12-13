@@ -1,0 +1,76 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  trivy:
+    name: Scan ${{ matrix.name }} image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cnpg-mint
+            dockerfile: Dockerfile
+          - name: cnpg-mint-worker
+            dockerfile: Dockerfile.worker
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image for scanning
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          load: true
+          tags: cnpg-mint-scan/${{ matrix.name }}:ci
+          cache-from: type=gha,scope=scan-${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=scan-${{ matrix.name }}
+
+      - name: Verify worker runtime hardening
+        if: matrix.name == 'cnpg-mint-worker'
+        run: |
+          docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --entrypoint /usr/bin/pg_amcheck \
+            cnpg-mint-scan/cnpg-mint-worker:ci --version
+          if docker run --rm --entrypoint /bin/sh cnpg-mint-scan/cnpg-mint-worker:ci -c "true" 2>/dev/null; then
+            echo "ERROR: /bin/sh must not exist in cnpg-mint-worker image"
+            exit 1
+          fi
+
+      - name: Report all vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: cnpg-mint-scan/${{ matrix.name }}:ci
+          format: table
+          scanners: vuln
+          exit-code: '0'
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          hide-progress: true
+
+      - name: Fail on HIGH or CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: cnpg-mint-scan/${{ matrix.name }}:ci
+          format: table
+          scanners: vuln
+          exit-code: '1'
+          severity: HIGH,CRITICAL
+          hide-progress: true
+          skip-setup-trivy: 'true'

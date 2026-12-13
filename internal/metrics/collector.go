@@ -12,18 +12,18 @@ import (
 
 const collectTimeout = 5 * time.Second
 
-// RunsTotal counts completed RecoveryRun transitions by policy, phase, and result.
+// RunsTotal counts completed RecoveryRun transitions by policy, policy_namespace, phase, and result.
 var RunsTotal = prometheus.NewCounterVec(
 	prometheus.CounterOpts{
 		Name: "cnpg_mint_runs_total",
-		Help: "Total number of RecoveryRun completions partitioned by policy, phase, and result.",
+		Help: "Total number of RecoveryRun completions partitioned by policy, policy_namespace, phase, and result.",
 	},
-	[]string{"policy", "phase", "result"},
+	[]string{"policy", "policy_namespace", "phase", "result"},
 )
 
-// RecordRunResult increments cnpg_mint_runs_total for the given policy, phase, and result.
-func RecordRunResult(policy, phase, result string) {
-	RunsTotal.WithLabelValues(policy, phase, result).Inc()
+// RecordRunResult increments cnpg_mint_runs_total for the given policy, policy_namespace, phase, and result.
+func RecordRunResult(policy, policyNamespace, phase, result string) {
+	RunsTotal.WithLabelValues(policy, policyNamespace, phase, result).Inc()
 }
 
 // DrillCollector is a custom prometheus.Collector that reads RecoveryPolicy objects from

@@ -147,14 +147,17 @@ func TestRecordRunResult(t *testing.T) {
 		t.Fatalf("failed to register RunsTotal: %v", err)
 	}
 
-	RecordRunResult("orders-db", "Verifying", "Succeeded")
-	RecordRunResult("orders-db", "Verifying", "Succeeded")
-	RecordRunResult("billing-db", "Restoring", "Failed")
+	RecordRunResult("orders-db", testMetricsNamespace, "DrillOnlySucceeded", "succeeded")
+	RecordRunResult("orders-db", testMetricsNamespace, "DrillOnlySucceeded", "succeeded")
+	RecordRunResult("billing-db", "other-quarantine", "Failed", "failed")
 
-	if got := testutil.ToFloat64(RunsTotal.WithLabelValues("orders-db", "Verifying", "Succeeded")); got != 2 {
-		t.Fatalf("expected orders-db counter = 2, got %v", got)
-	}
-	if got := testutil.ToFloat64(RunsTotal.WithLabelValues("billing-db", "Restoring", "Failed")); got != 1 {
-		t.Fatalf("expected billing-db counter = 1, got %v", got)
+	expected := `
+# HELP cnpg_mint_runs_total Total number of RecoveryRun completions partitioned by policy, policy_namespace, phase, and result.
+# TYPE cnpg_mint_runs_total counter
+cnpg_mint_runs_total{phase="DrillOnlySucceeded",policy="orders-db",policy_namespace="quarantine",result="succeeded"} 2
+cnpg_mint_runs_total{phase="Failed",policy="billing-db",policy_namespace="other-quarantine",result="failed"} 1
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(expected)); err != nil {
+		t.Fatalf("runs_total metrics mismatch:\n%v", err)
 	}
 }
