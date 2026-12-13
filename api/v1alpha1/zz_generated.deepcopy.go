@@ -5,7 +5,8 @@
 package v1alpha1
 
 import (
-	"k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -282,7 +283,7 @@ func (in *RecoveryPolicyStatus) DeepCopyInto(out *RecoveryPolicyStatus) {
 	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
-		*out = make([]v1.Condition, len(*in))
+		*out = make([]metav1.Condition, len(*in))
 		for i := range *in {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
@@ -404,7 +405,7 @@ func (in *RecoveryRunStatus) DeepCopyInto(out *RecoveryRunStatus) {
 	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
-		*out = make([]v1.Condition, len(*in))
+		*out = make([]metav1.Condition, len(*in))
 		for i := range *in {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
@@ -437,6 +438,18 @@ func (in *RecoverySpec) DeepCopyInto(out *RecoverySpec) {
 		for key, val := range *in {
 			(*out)[key] = val
 		}
+	}
+	if in.Tolerations != nil {
+		in, out := &in.Tolerations, &out.Tolerations
+		*out = make([]v1.Toleration, len(*in))
+		for i := range *in {
+			(*in)[i].DeepCopyInto(&(*out)[i])
+		}
+	}
+	if in.ImagePullSecrets != nil {
+		in, out := &in.ImagePullSecrets, &out.ImagePullSecrets
+		*out = make([]v1.LocalObjectReference, len(*in))
+		copy(*out, *in)
 	}
 	if in.SharedPreloadLibraries != nil {
 		in, out := &in.SharedPreloadLibraries, &out.SharedPreloadLibraries
@@ -539,22 +552,22 @@ func (in *TimeoutsSpec) DeepCopyInto(out *TimeoutsSpec) {
 	*out = *in
 	if in.Queue != nil {
 		in, out := &in.Queue, &out.Queue
-		*out = new(v1.Duration)
+		*out = new(metav1.Duration)
 		**out = **in
 	}
 	if in.Recovery != nil {
 		in, out := &in.Recovery, &out.Recovery
-		*out = new(v1.Duration)
+		*out = new(metav1.Duration)
 		**out = **in
 	}
 	if in.Verify != nil {
 		in, out := &in.Verify, &out.Verify
-		*out = new(v1.Duration)
+		*out = new(metav1.Duration)
 		**out = **in
 	}
 	if in.Total != nil {
 		in, out := &in.Total, &out.Total
-		*out = new(v1.Duration)
+		*out = new(metav1.Duration)
 		**out = **in
 	}
 }
@@ -579,12 +592,12 @@ func (in *VerifySpec) DeepCopyInto(out *VerifySpec) {
 	}
 	if in.RTOThreshold != nil {
 		in, out := &in.RTOThreshold, &out.RTOThreshold
-		*out = new(v1.Duration)
+		*out = new(metav1.Duration)
 		**out = **in
 	}
 	if in.RPOThreshold != nil {
 		in, out := &in.RPOThreshold, &out.RPOThreshold
-		*out = new(v1.Duration)
+		*out = new(metav1.Duration)
 		**out = **in
 	}
 	in.Amcheck.DeepCopyInto(&out.Amcheck)

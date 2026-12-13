@@ -171,6 +171,14 @@ type RecoverySpec struct {
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
+	// tolerations specifies scheduling tolerations for the quarantine PostgreSQL pod.
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
+	// imagePullSecrets lists Secret names in the quarantine namespace for pulling PostgreSQL and extension images.
+	// +optional
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
 	// sharedPreloadLibraries passes Cluster.spec.postgresql.shared_preload_libraries.
 	// +optional
 	SharedPreloadLibraries []string `json:"sharedPreloadLibraries,omitempty"`

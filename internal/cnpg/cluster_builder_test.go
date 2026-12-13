@@ -16,6 +16,9 @@ const (
 	testWALLevelLogical = "logical"
 	testExtLibPath      = "/lib"
 	testBackupBucket    = "pg-backups-ro"
+	testPullSecretName  = "acr-pull"
+	testTolerationKey   = "dr-pool"
+	testTolerationValue = "true"
 )
 
 func basePolicyAndRun() (*v1alpha1.RecoveryPolicy, *v1alpha1.RecoveryRun) {
@@ -328,4 +331,113 @@ func TestBuildQuarantineCluster_Errors(t *testing.T) {
 			t.Fatal("expected error when both BarmanObjectStore and Plugin are set")
 		}
 	})
+}
+
+func TestBuildQuarantineCluster_ImagePullSecretsAndTolerations(t *testing.T) {
+	tests := []struct {
+		name             string
+		imagePullSecrets []corev1.LocalObjectReference
+		tolerations      []corev1.Toleration
+		mutateAfterBuild bool
+		wantPullSecrets  []cnpgv1.LocalObjectReference
+		wantTolerations  []corev1.Toleration
+	}{
+		{
+			name: "sets imagePullSecrets and tolerations",
+			imagePullSecrets: []corev1.LocalObjectReference{
+				{Name: testPullSecretName},
+				{Name: "ghcr-pull"},
+			},
+			tolerations: []corev1.Toleration{
+				{
+					Key:      testTolerationKey,
+					Operator: corev1.TolerationOpEqual,
+					Value:    testTolerationValue,
+					Effect:   corev1.TaintEffectNoSchedule,
+				},
+			},
+			wantPullSecrets: []cnpgv1.LocalObjectReference{
+				{Name: testPullSecretName},
+				{Name: "ghcr-pull"},
+			},
+			wantTolerations: []corev1.Toleration{
+				{
+					Key:      testTolerationKey,
+					Operator: corev1.TolerationOpEqual,
+					Value:    testTolerationValue,
+					Effect:   corev1.TaintEffectNoSchedule,
+				},
+			},
+		},
+		{
+			name: "deep copies imagePullSecrets and tolerations",
+			imagePullSecrets: []corev1.LocalObjectReference{
+				{Name: testPullSecretName},
+			},
+			tolerations: []corev1.Toleration{
+				{
+					Key:               testTolerationKey,
+					Operator:          corev1.TolerationOpEqual,
+					Value:             testTolerationValue,
+					Effect:            corev1.TaintEffectNoSchedule,
+					TolerationSeconds: new(int64(60)),
+				},
+			},
+			mutateAfterBuild: true,
+			wantPullSecrets: []cnpgv1.LocalObjectReference{
+				{Name: testPullSecretName},
+			},
+			wantTolerations: []corev1.Toleration{
+				{
+					Key:               testTolerationKey,
+					Operator:          corev1.TolerationOpEqual,
+					Value:             testTolerationValue,
+					Effect:            corev1.TaintEffectNoSchedule,
+					TolerationSeconds: new(int64(60)),
+				},
+			},
+		},
+		{
+			name:             "nil imagePullSecrets and tolerations remain nil",
+			imagePullSecrets: nil,
+			tolerations:      nil,
+			wantPullSecrets:  nil,
+			wantTolerations:  nil,
+		},
+		{
+			name:             "empty imagePullSecrets and tolerations remain nil",
+			imagePullSecrets: []corev1.LocalObjectReference{},
+			tolerations:      []corev1.Toleration{},
+			wantPullSecrets:  nil,
+			wantTolerations:  nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			policy, run := basePolicyAndRun()
+			policy.Spec.Recovery.ImagePullSecrets = tc.imagePullSecrets
+			policy.Spec.Recovery.Tolerations = tc.tolerations
+
+			cluster, err := BuildQuarantineCluster(policy, run, "mint-pull-toleration")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if tc.mutateAfterBuild {
+				policy.Spec.Recovery.ImagePullSecrets[0].Name = "mutated-secret"
+				policy.Spec.Recovery.Tolerations[0].Key = "mutated-key"
+				if policy.Spec.Recovery.Tolerations[0].TolerationSeconds != nil {
+					*policy.Spec.Recovery.Tolerations[0].TolerationSeconds = 999
+				}
+			}
+
+			if !reflect.DeepEqual(cluster.Spec.ImagePullSecrets, tc.wantPullSecrets) {
+				t.Errorf("ImagePullSecrets = %#v, want %#v", cluster.Spec.ImagePullSecrets, tc.wantPullSecrets)
+			}
+			if !reflect.DeepEqual(cluster.Spec.Affinity.Tolerations, tc.wantTolerations) {
+				t.Errorf("Affinity.Tolerations = %#v, want %#v", cluster.Spec.Affinity.Tolerations, tc.wantTolerations)
+			}
+		})
+	}
 }
