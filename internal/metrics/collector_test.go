@@ -95,19 +95,19 @@ func TestDrillCollector_CollectAndDeletion(t *testing.T) {
 	expected := `
 # HELP cnpg_mint_drill_last_success_timestamp_seconds Unix timestamp in seconds of the last successful DR drill.
 # TYPE cnpg_mint_drill_last_success_timestamp_seconds gauge
-cnpg_mint_drill_last_success_timestamp_seconds{namespace="quarantine",policy="billing-db"} 1.6999e+09
-cnpg_mint_drill_last_success_timestamp_seconds{namespace="quarantine",policy="orders-db"} 1.7e+09
+cnpg_mint_drill_last_success_timestamp_seconds{policy="billing-db",policy_namespace="quarantine"} 1.6999e+09
+cnpg_mint_drill_last_success_timestamp_seconds{policy="orders-db",policy_namespace="quarantine"} 1.7e+09
 # HELP cnpg_mint_drill_rpo_seconds Measured technical Recovery Point Objective (RPO) in seconds of the latest DR drill.
 # TYPE cnpg_mint_drill_rpo_seconds gauge
-cnpg_mint_drill_rpo_seconds{namespace="quarantine",policy="orders-db"} 15
+cnpg_mint_drill_rpo_seconds{policy="orders-db",policy_namespace="quarantine"} 15
 # HELP cnpg_mint_drill_rto_seconds Measured Recovery Time Objective (RTO) in seconds of the latest DR drill.
 # TYPE cnpg_mint_drill_rto_seconds gauge
-cnpg_mint_drill_rto_seconds{namespace="quarantine",policy="billing-db"} 240
-cnpg_mint_drill_rto_seconds{namespace="quarantine",policy="orders-db"} 120
+cnpg_mint_drill_rto_seconds{policy="billing-db",policy_namespace="quarantine"} 240
+cnpg_mint_drill_rto_seconds{policy="orders-db",policy_namespace="quarantine"} 120
 # HELP cnpg_mint_drill_status Result of the latest DR drill (1 = passed, 0 = failed).
 # TYPE cnpg_mint_drill_status gauge
-cnpg_mint_drill_status{namespace="quarantine",policy="billing-db"} 0
-cnpg_mint_drill_status{namespace="quarantine",policy="orders-db"} 1
+cnpg_mint_drill_status{policy="billing-db",policy_namespace="quarantine"} 0
+cnpg_mint_drill_status{policy="orders-db",policy_namespace="quarantine"} 1
 `
 	if err := testutil.GatherAndCompare(reg, strings.NewReader(expected)); err != nil {
 		t.Fatalf("metrics mismatch before deletion:\n%v", err)
@@ -125,13 +125,13 @@ cnpg_mint_drill_status{namespace="quarantine",policy="orders-db"} 1
 	expectedAfterDelete := `
 # HELP cnpg_mint_drill_last_success_timestamp_seconds Unix timestamp in seconds of the last successful DR drill.
 # TYPE cnpg_mint_drill_last_success_timestamp_seconds gauge
-cnpg_mint_drill_last_success_timestamp_seconds{namespace="quarantine",policy="billing-db"} 1.6999e+09
+cnpg_mint_drill_last_success_timestamp_seconds{policy="billing-db",policy_namespace="quarantine"} 1.6999e+09
 # HELP cnpg_mint_drill_rto_seconds Measured Recovery Time Objective (RTO) in seconds of the latest DR drill.
 # TYPE cnpg_mint_drill_rto_seconds gauge
-cnpg_mint_drill_rto_seconds{namespace="quarantine",policy="billing-db"} 240
+cnpg_mint_drill_rto_seconds{policy="billing-db",policy_namespace="quarantine"} 240
 # HELP cnpg_mint_drill_status Result of the latest DR drill (1 = passed, 0 = failed).
 # TYPE cnpg_mint_drill_status gauge
-cnpg_mint_drill_status{namespace="quarantine",policy="billing-db"} 0
+cnpg_mint_drill_status{policy="billing-db",policy_namespace="quarantine"} 0
 `
 	if err := testutil.GatherAndCompare(reg, strings.NewReader(expectedAfterDelete)); err != nil {
 		t.Fatalf("metrics mismatch after deletion:\n%v", err)

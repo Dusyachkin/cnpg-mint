@@ -15,10 +15,10 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: "CNPG DR verification drill failed ({{ $labels.namespace }}/{{ $labels.policy }})"
+            summary: "CNPG DR verification drill failed ({{ $labels.policy_namespace }}/{{ $labels.policy }})"
             description: >-
               The latest disaster recovery drill for RecoveryPolicy {{ $labels.policy }}
-              in namespace {{ $labels.namespace }} failed. Inspect the latest RecoveryRun
+              in namespace {{ $labels.policy_namespace }} failed. Inspect the latest RecoveryRun
               status and verification job logs.
 
         - alert: CnpgMintDrillStale
@@ -27,9 +27,9 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "CNPG DR verification drill is stale ({{ $labels.namespace }}/{{ $labels.policy }})"
+            summary: "CNPG DR verification drill is stale ({{ $labels.policy_namespace }}/{{ $labels.policy }})"
             description: >-
-              RecoveryPolicy {{ $labels.policy }} in namespace {{ $labels.namespace }}
+              RecoveryPolicy {{ $labels.policy }} in namespace {{ $labels.policy_namespace }}
               has not recorded a successful DR verification drill for more than 36 hours.
 
         - alert: CnpgMintRunFailures

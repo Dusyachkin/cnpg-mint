@@ -123,8 +123,14 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 | `metrics.serviceMonitor.namespace` | Optional namespace for `ServiceMonitor` | `""` |
 | `metrics.serviceMonitor.interval` | Scrape interval | `30s` |
 | `metrics.serviceMonitor.scrapeTimeout` | Scrape timeout | `10s` |
+| `metrics.serviceMonitor.honorLabels` | Preserve exported metric labels such as `policy_namespace` without Prometheus prefixing | `false` |
 | `metrics.serviceMonitor.additionalLabels` | Extra labels for `ServiceMonitor` discovery | `{}` |
 | `metrics.serviceMonitor.insecureSkipVerify` | Skip TLS verification on self-signed HTTPS metrics endpoint | `true` |
+| `metrics.prometheusRule.enabled` | Create Prometheus Operator `PrometheusRule` | `false` |
+| `metrics.prometheusRule.namespace` | Optional namespace for `PrometheusRule` | `""` |
+| `metrics.prometheusRule.additionalLabels` | Extra labels for `PrometheusRule` discovery | `{}` |
+| `metrics.prometheusRule.staleThresholdSeconds` | Age threshold in seconds before `CnpgMintDrillStale` fires | `129600` |
+| `metrics.prometheusRule.additionalRules` | Extra alerting/recording rules appended to the `PrometheusRule` group | `[]` |
 
 ### Quarantine NetworkPolicies
 
