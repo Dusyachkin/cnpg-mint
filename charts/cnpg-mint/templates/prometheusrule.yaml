@@ -26,7 +26,7 @@ spec:
               status and verification job logs.
 
         - alert: CnpgMintDrillStale
-          expr: (time() - cnpg_mint_drill_last_success_timestamp_seconds) > {{ .Values.metrics.prometheusRule.staleThresholdSeconds }}
+          expr: (time() - cnpg_mint_drill_last_success_timestamp_seconds) > {{ .Values.metrics.prometheusRule.staleThresholdSeconds | int64 }}
           for: 15m
           labels:
             severity: warning
@@ -34,7 +34,7 @@ spec:
             summary: "CNPG DR verification drill is stale ({{ "{{ $labels.policy_namespace }}" }}/{{ "{{ $labels.policy }}" }})"
             description: >-
               RecoveryPolicy {{ "{{ $labels.policy }}" }} in namespace {{ "{{ $labels.policy_namespace }}" }}
-              has not recorded a successful DR verification drill for more than {{ .Values.metrics.prometheusRule.staleThresholdSeconds }} seconds.
+              has not recorded a successful DR verification drill for more than {{ .Values.metrics.prometheusRule.staleThresholdSeconds | int64 }} seconds.
 
         - alert: CnpgMintRunFailures
           expr: increase(cnpg_mint_runs_total{result="failed"}[24h]) > 0

@@ -553,6 +553,21 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 	}
 	metrics.RecordRunResult(run.Spec.PolicyRef.Name, string(terminalPhase), resultLabel)
 
+	if run.Status.RetainUntil != nil {
+		log.Info("Completed RecoveryRun",
+			"run", run.Name,
+			"policy", run.Spec.PolicyRef.Name,
+			"phase", terminalPhase,
+			"retainUntil", run.Status.RetainUntil.UTC().Format(time.RFC3339),
+		)
+	} else {
+		log.Info("Completed RecoveryRun",
+			"run", run.Name,
+			"policy", run.Spec.PolicyRef.Name,
+			"phase", terminalPhase,
+		)
+	}
+
 	conflicted, err := r.removeFinalizer(ctx, run)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -561,7 +576,6 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
-	log.Info("Completed RecoveryRun", "run", run.Name, "policy", run.Spec.PolicyRef.Name, "phase", terminalPhase)
 	return ctrl.Result{}, nil
 }
 

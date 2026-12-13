@@ -402,6 +402,19 @@ func TestBuildVerifyJob_SchedulingAndResources(t *testing.T) {
 			},
 		},
 		{
+			name:             "claims-only resources override preserves claims without merging defaults",
+			recoverySelector: nil,
+			recoveryTolerate: nil,
+			verifyResources: corev1.ResourceRequirements{
+				Claims: []corev1.ResourceClaim{{Name: "gpu"}},
+			},
+			wantSelector:    nil,
+			wantTolerations: nil,
+			wantResources: corev1.ResourceRequirements{
+				Claims: []corev1.ResourceClaim{{Name: "gpu"}},
+			},
+		},
+		{
 			name:               "neither verifySpec nor recoverySpec sets scheduling, defaults and PSS remain",
 			recoverySelector:   nil,
 			recoveryTolerate:   nil,

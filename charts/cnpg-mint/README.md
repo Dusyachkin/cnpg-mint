@@ -48,6 +48,18 @@ helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.1.2 \
 
 > **Note:** `--force-conflicts` transfers field ownership cleanly if the CRDs were previously installed with client-side `helm install` or `kubectl apply`. If you deploy via ArgoCD, add `ServerSideApply=true` to `spec.syncPolicy.syncOptions` so ArgoCD applies `crds/` updates during sync without hitting the 262 KiB `last-applied-configuration` annotation limit.
 
+### Upgrading from `v0.1.2`
+
+Before upgrading an existing `v0.1.2` installation to `v0.1.3`:
+
+1. **`spec.concurrencyGroup: "default"` serialization:** Existing `RecoveryPolicy` objects created under `v0.1.2` (for example from `config/samples/v1alpha1_recoverypolicy.yaml`) may have `spec.concurrencyGroup: "default"` persisted in etcd. In `v0.1.3`, any non-empty `concurrencyGroup` serializes matching policies to 1 concurrent run. Remove the field from existing policies that do not need cross-policy serialization:
+
+```bash
+kubectl -n cnpg-mint-quarantine patch recoverypolicy <name> --type=json -p='[{"op":"remove","path":"/spec/concurrencyGroup"}]'
+```
+
+2. **Prometheus metric label rename:** All `cnpg_mint_drill_*` metrics renamed the `namespace` label to `policy_namespace` to avoid colliding with Prometheus `namespace` target labels. Update any custom dashboards and alerting rules to reference `policy_namespace`.
+
 ## GitOps / ArgoCD Multi-Source (OCI)
 
 To deploy `oci://ghcr.io/dusyachkin/charts/cnpg-mint` from GHCR alongside a Git repository holding your environment `values.yaml`, register the OCI registry prefix in ArgoCD with `enableOCI: "true"` and reference the values repository via `ref: values`.

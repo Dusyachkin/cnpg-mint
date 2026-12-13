@@ -244,7 +244,7 @@ func defaultVerifyResources() corev1.ResourceRequirements {
 }
 
 func resolveVerifyResources(explicit corev1.ResourceRequirements) corev1.ResourceRequirements {
-	if len(explicit.Requests) == 0 && len(explicit.Limits) == 0 {
+	if len(explicit.Requests) == 0 && len(explicit.Limits) == 0 && len(explicit.Claims) == 0 {
 		return defaultVerifyResources()
 	}
 	return *explicit.DeepCopy()

@@ -81,11 +81,13 @@ spec:
         {{- with .Values.quarantineNetworkPolicies.objectStore.peers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+      {{- with .Values.quarantineNetworkPolicies.objectStore.ports }}
       ports:
-        {{- range .Values.quarantineNetworkPolicies.objectStore.ports }}
+        {{- range . }}
         - protocol: TCP
           port: {{ . }}
         {{- end }}
+      {{- end }}
     {{- end }}
 ---
 # Restrict verification worker Jobs strictly to DNS and quarantine PostgreSQL pods.
