@@ -131,7 +131,7 @@ docker-push: ## Push docker image with the manager.
 
 .PHONY: docker-build-worker
 docker-build-worker: ## Build docker image with the verification worker.
-	$(CONTAINER_TOOL) build -f Dockerfile.worker -t ${WORKER_IMG} .
+	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) $(if $(ALPINE_IMAGE),--build-arg ALPINE_IMAGE=$(ALPINE_IMAGE)) -f Dockerfile.worker -t ${WORKER_IMG} .
 
 .PHONY: docker-push-worker
 docker-push-worker: ## Push docker image with the verification worker.
@@ -144,7 +144,7 @@ docker-buildx: ## Build and push multi-arch manager and worker images.
 	- $(CONTAINER_TOOL) buildx create --name cnpg-mint-builder
 	$(CONTAINER_TOOL) buildx use cnpg-mint-builder
 	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} .
-	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --tag ${WORKER_IMG} -f Dockerfile.worker .
+	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) $(if $(ALPINE_IMAGE),--build-arg ALPINE_IMAGE=$(ALPINE_IMAGE)) --tag ${WORKER_IMG} -f Dockerfile.worker .
 	- $(CONTAINER_TOOL) buildx rm cnpg-mint-builder
 
 .PHONY: build-installer

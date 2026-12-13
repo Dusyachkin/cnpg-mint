@@ -1,5 +1,8 @@
 # Build the cnpg-mint-worker binary
-FROM --platform=${BUILDPLATFORM} golang:1.26-bookworm AS builder
+# Override BASE_IMAGE / ALPINE_IMAGE to build from another registry, e.g. docker.io/library/golang:1.26
+ARG BASE_IMAGE=golang:1.26
+ARG ALPINE_IMAGE=alpine:3.25
+FROM --platform=${BUILDPLATFORM} ${BASE_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
@@ -12,32 +15,41 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -trimpath -ldflags="-s -w" -o /out/cnpg-mint-worker ./cmd/worker
 
-# Minimal Debian runtime with PostgreSQL 18 client tools (pg_amcheck, psql)
-FROM debian:bookworm-slim
-
-LABEL org.opencontainers.image.source="https://github.com/Dusyachkin/cnpg-mint" \
-      org.opencontainers.image.description="Verification worker image for cnpg-mint (psql and pg_amcheck)" \
-      org.opencontainers.image.licenses="Apache-2.0"
+# Assemble a minimal, shell-less Alpine rootfs containing only pg_amcheck, its
+# runtime shared libraries (musl, OpenSSL, libpq), CA certificates, and a valid
+# apk package database so vulnerability scanners (e.g. Trivy) can audit every
+# shipped OS package accurately.
+FROM ${ALPINE_IMAGE} AS rootfs
 
 RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl gnupg; \
-    install -d /usr/share/postgresql-common/pgdg; \
-    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
-      | gpg --dearmor -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg; \
-    echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
-      > /etc/apt/sources.list.d/pgdg.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends postgresql-client-18; \
-    apt-get purge -y --auto-remove curl gnupg; \
-    rm -rf /var/lib/apt/lists/*
+    apk add --no-cache postgresql18-client; \
+    mkdir -p /rootfs/etc /rootfs/tmp /rootfs/usr/bin; \
+    chmod 1777 /rootfs/tmp; \
+    apk --root /rootfs --initdb \
+      --keys-dir /etc/apk/keys \
+      --repositories-file /etc/apk/repositories \
+      add --no-cache --no-scripts \
+      alpine-release \
+      ca-certificates-bundle \
+      libpq; \
+    install -m 0755 /usr/libexec/postgresql18/pg_amcheck /rootfs/usr/bin/pg_amcheck; \
+    awk -v RS='' '/(^|\n)P:postgresql18-client\n/ { print; print "" }' \
+      /lib/apk/db/installed >> /rootfs/lib/apk/db/installed; \
+    printf 'nonroot:x:65532:65532:nonroot:/nonexistent:/sbin/nologin\n' > /rootfs/etc/passwd; \
+    printf 'nonroot:x:65532:\n' > /rootfs/etc/group; \
+    rm -rf /rootfs/var/cache/apk /rootfs/etc/apk/cache
 
-RUN groupadd --gid 65532 --system nonroot \
-    && useradd --uid 65532 --gid 65532 --system --home-dir /nonexistent --shell /usr/sbin/nologin nonroot
+# Distroless-like minimal runtime image (no shell, no busybox, no package manager)
+FROM scratch
 
-ENV PATH="/usr/lib/postgresql/18/bin:${PATH}"
+LABEL org.opencontainers.image.source="https://github.com/Dusyachkin/cnpg-mint" \
+      org.opencontainers.image.description="Verification worker image for cnpg-mint (pg_amcheck and read-only SQL assertions)" \
+      org.opencontainers.image.licenses="Apache-2.0"
 
+COPY --from=rootfs /rootfs /
 COPY --from=builder /out/cnpg-mint-worker /usr/local/bin/cnpg-mint-worker
+
+ENV PATH="/usr/local/bin:/usr/bin"
 
 USER 65532:65532
 
