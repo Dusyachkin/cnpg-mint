@@ -61,11 +61,11 @@ spec:
             description: spec defines the desired state of RecoveryPolicy
             properties:
               concurrencyGroup:
-                default: default
-                description: concurrencyGroup groups policies sharing a concurrency
-                  slot pool.
+                description: |-
+                  concurrencyGroup optionally serializes RecoveryRuns across policies that share the same non-empty group name
+                  (at most one executing run per group, within global --max-concurrent). When empty, runs are only limited by
+                  global --max-concurrent.
                 maxLength: 63
-                minLength: 1
                 type: string
               concurrencyPolicy:
                 default: Forbid

@@ -370,9 +370,9 @@ type RecoveryPolicySpec struct {
 	// +optional
 	ConcurrencyPolicy ConcurrencyPolicy `json:"concurrencyPolicy,omitempty"`
 
-	// concurrencyGroup groups policies sharing a concurrency slot pool.
-	// +kubebuilder:default="default"
-	// +kubebuilder:validation:MinLength=1
+	// concurrencyGroup optionally serializes RecoveryRuns across policies that share the same non-empty group name
+	// (at most one executing run per group, within global --max-concurrent). When empty, runs are only limited by
+	// global --max-concurrent.
 	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	ConcurrencyGroup string `json:"concurrencyGroup,omitempty"`

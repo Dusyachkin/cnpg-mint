@@ -372,4 +372,166 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &v1alpha1.RecoveryRun{}))).To(BeTrue())
 	})
+
+	It("allows ungrouped RecoveryRuns to execute in parallel up to max-concurrent", func() {
+		ns := createTestNamespace("run-ungrouped")
+		policy1 := newTestPolicy(ns, "orders-db", "0 3 * * *")
+		policy2 := newTestPolicy(ns, "billing-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy1)).To(Succeed())
+		Expect(k8sClient.Create(ctx, policy2)).To(Succeed())
+
+		run1 := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "orders-db-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy1.Name},
+			},
+		}
+		run2 := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "billing-db-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy2.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run1)).To(Succeed())
+		Expect(k8sClient.Create(ctx, run2)).To(Succeed())
+
+		now := time.Date(2026, 6, 1, 7, 0, 0, 0, time.UTC)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 2,
+			Clock:         func() time.Time { return now },
+		}
+		req1 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run1.Name}}
+		req2 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run2.Name}}
+
+		// Pending -> Queued for both runs; empty concurrencyGroup must remain empty (not coerced to "default").
+		_, err := reconciler.Reconcile(ctx, req1)
+		Expect(err).NotTo(HaveOccurred())
+		now = now.Add(time.Minute)
+		_, err = reconciler.Reconcile(ctx, req2)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req1.NamespacedName, run1)).To(Succeed())
+		Expect(run1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseQueued))
+		Expect(run1.Status.ConcurrencyGroup).To(BeEmpty())
+
+		Expect(k8sClient.Get(ctx, req2.NamespacedName, run2)).To(Succeed())
+		Expect(run2.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseQueued))
+		Expect(run2.Status.ConcurrencyGroup).To(BeEmpty())
+
+		// Queued -> Restoring concurrently for both ungrouped runs.
+		now = now.Add(10 * time.Second)
+		_, err = reconciler.Reconcile(ctx, req1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, req1.NamespacedName, run1)).To(Succeed())
+		Expect(run1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+
+		_, err = reconciler.Reconcile(ctx, req2)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, req2.NamespacedName, run2)).To(Succeed())
+		Expect(run2.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+	})
+
+	It("serializes runs sharing a non-empty concurrencyGroup while letting other eligible runs proceed", func() {
+		ns := createTestNamespace("run-conc-group")
+		policyA1 := newTestPolicy(ns, "heavy-a1", "0 3 * * *")
+		policyA1.Spec.ConcurrencyGroup = "heavy"
+		policyA2 := newTestPolicy(ns, "heavy-a2", "0 3 * * *")
+		policyA2.Spec.ConcurrencyGroup = "heavy"
+		policyB1 := newTestPolicy(ns, "ungrouped-b1", "0 3 * * *")
+		policyC1 := newTestPolicy(ns, "light-c1", "0 3 * * *")
+		policyC1.Spec.ConcurrencyGroup = "light"
+		Expect(k8sClient.Create(ctx, policyA1)).To(Succeed())
+		Expect(k8sClient.Create(ctx, policyA2)).To(Succeed())
+		Expect(k8sClient.Create(ctx, policyB1)).To(Succeed())
+		Expect(k8sClient.Create(ctx, policyC1)).To(Succeed())
+
+		t0 := time.Date(2026, 6, 1, 8, 0, 0, 0, time.UTC)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 2,
+			Clock:         func() time.Time { return t0.Add(5 * time.Minute) },
+		}
+
+		makeQueuedRun := func(name string, policy *v1alpha1.RecoveryPolicy, queuedAt time.Time) *v1alpha1.RecoveryRun {
+			r := &v1alpha1.RecoveryRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       name,
+					Namespace:  ns,
+					Finalizers: []string{naming.FinalizerName},
+				},
+				Spec: v1alpha1.RecoveryRunSpec{
+					PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+				},
+			}
+			Expect(k8sClient.Create(ctx, r)).To(Succeed())
+			r.Status.Phase = v1alpha1.RecoveryRunPhaseQueued
+			r.Status.QueuedAt = &metav1.Time{Time: queuedAt}
+			r.Status.PhaseStartedAt = &metav1.Time{Time: queuedAt}
+			r.Status.ConcurrencyGroup = policy.Spec.ConcurrencyGroup
+			r.Status.ClusterName = naming.ClusterName(policy.Name, r.Name)
+			Expect(k8sClient.Status().Update(ctx, r)).To(Succeed())
+			return r
+		}
+
+		runA1 := makeQueuedRun("run-a1", policyA1, t0)
+		runA2 := makeQueuedRun("run-a2", policyA2, t0.Add(time.Minute))
+		runB1 := makeQueuedRun("run-b1", policyB1, t0.Add(2*time.Minute))
+		runC1 := makeQueuedRun("run-c1", policyC1, t0.Add(3*time.Minute))
+
+		reqA1 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: runA1.Name}}
+		reqA2 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: runA2.Name}}
+		reqB1 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: runB1.Name}}
+		reqC1 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: runC1.Name}}
+
+		// runA1 starts (Restoring).
+		_, err := reconciler.Reconcile(ctx, reqA1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, reqA1.NamespacedName, runA1)).To(Succeed())
+		Expect(runA1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+
+		// runA2 stays Queued because group "heavy" is busy even though executing (1) < maxConcurrent (2).
+		_, err = reconciler.Reconcile(ctx, reqA2)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, reqA2.NamespacedName, runA2)).To(Succeed())
+		Expect(runA2.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseQueued))
+
+		// runB1 (ungrouped) skips ahead of blocked runA2 and starts (Restoring).
+		_, err = reconciler.Reconcile(ctx, reqB1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, reqB1.NamespacedName, runB1)).To(Succeed())
+		Expect(runB1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+
+		// runC1 stays Queued because executing (2) == maxConcurrent (2).
+		_, err = reconciler.Reconcile(ctx, reqC1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, reqC1.NamespacedName, runC1)).To(Succeed())
+		Expect(runC1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseQueued))
+
+		// Mark runA1 terminal (DrillOnlySucceeded) -> frees both global slot and "heavy" group.
+		runA1.Status.Phase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		Expect(k8sClient.Status().Update(ctx, runA1)).To(Succeed())
+
+		// runC1 still waits behind runA2 in FIFO order now that "heavy" is free.
+		_, err = reconciler.Reconcile(ctx, reqC1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, reqC1.NamespacedName, runC1)).To(Succeed())
+		Expect(runC1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseQueued))
+
+		// runA2 starts (Restoring), FIFO ahead of runC1.
+		_, err = reconciler.Reconcile(ctx, reqA2)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, reqA2.NamespacedName, runA2)).To(Succeed())
+		Expect(runA2.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+	})
 })

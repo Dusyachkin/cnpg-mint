@@ -147,16 +147,11 @@ func (r *RecoveryRunReconciler) reconcilePending(
 		}
 	}
 
-	concGroup := policy.Spec.ConcurrencyGroup
-	if concGroup == "" {
-		concGroup = "default"
-	}
-
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.Phase = v1alpha1.RecoveryRunPhaseQueued
 	run.Status.QueuedAt = &metav1.Time{Time: now}
 	run.Status.PhaseStartedAt = &metav1.Time{Time: now}
-	run.Status.ConcurrencyGroup = concGroup
+	run.Status.ConcurrencyGroup = policy.Spec.ConcurrencyGroup
 	run.Status.ClusterName = naming.ClusterName(policy.Name, run.Name)
 	run.Status.Message = "Queued waiting for execution slot"
 
@@ -249,11 +244,15 @@ func (r *RecoveryRunReconciler) canStartFromQueue(ctx context.Context, run *v1al
 	}
 
 	executing := 0
+	busyGroups := make(map[string]bool)
 	var queued []v1alpha1.RecoveryRun
 	for i := range runList.Items {
 		item := runList.Items[i]
 		if item.Status.Phase.IsExecuting() {
 			executing++
+			if item.Status.ConcurrencyGroup != "" {
+				busyGroups[item.Status.ConcurrencyGroup] = true
+			}
 			continue
 		}
 		if item.Status.Phase == v1alpha1.RecoveryRunPhaseQueued && item.DeletionTimestamp.IsZero() {
@@ -265,8 +264,15 @@ func (r *RecoveryRunReconciler) canStartFromQueue(ctx context.Context, run *v1al
 		return false, nil
 	}
 
-	sortQueuedRuns(queued)
-	return len(queued) > 0 && queued[0].Name == run.Name, nil
+	eligible := make([]v1alpha1.RecoveryRun, 0, len(queued))
+	for i := range queued {
+		if queued[i].Status.ConcurrencyGroup == "" || !busyGroups[queued[i].Status.ConcurrencyGroup] {
+			eligible = append(eligible, queued[i])
+		}
+	}
+
+	sortQueuedRuns(eligible)
+	return len(eligible) > 0 && eligible[0].Name == run.Name, nil
 }
 
 func (r *RecoveryRunReconciler) reconcileRestoring(
