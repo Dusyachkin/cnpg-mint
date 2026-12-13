@@ -38,7 +38,7 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "CNPG DR verification runs failed in the last 24h ({{ $labels.policy }})"
+            summary: "CNPG DR verification runs failed in the last 24h ({{ $labels.policy_namespace }}/{{ $labels.policy }})"
             description: >-
-              RecoveryPolicy {{ $labels.policy }} recorded {{ $value | printf "%.0f" }} failed
+              RecoveryPolicy {{ $labels.policy }} in namespace {{ $labels.policy_namespace }} recorded {{ $value | printf "%.0f" }} failed
               RecoveryRun transition(s) in phase {{ $labels.phase }} over the past 24 hours.

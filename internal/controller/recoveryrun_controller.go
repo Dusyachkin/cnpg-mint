@@ -147,7 +147,7 @@ func (r *RecoveryRunReconciler) reconcilePending(
 			if err := r.Status().Update(ctx, run); err != nil {
 				return ctrl.Result{}, err
 			}
-			metrics.RecordRunResult(run.Spec.PolicyRef.Name, string(v1alpha1.RecoveryRunPhaseFailed), "failed")
+			metrics.RecordRunResult(run.Spec.PolicyRef.Name, run.Namespace, string(v1alpha1.RecoveryRunPhaseFailed), "failed")
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -551,7 +551,7 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 	if terminalPhase == v1alpha1.RecoveryRunPhaseDrillOnlySucceeded {
 		resultLabel = "succeeded"
 	}
-	metrics.RecordRunResult(run.Spec.PolicyRef.Name, string(terminalPhase), resultLabel)
+	metrics.RecordRunResult(run.Spec.PolicyRef.Name, run.Namespace, string(terminalPhase), resultLabel)
 
 	if run.Status.RetainUntil != nil {
 		log.Info("Completed RecoveryRun",
@@ -619,14 +619,17 @@ func (r *RecoveryRunReconciler) ensureVerifyJobDeleted(ctx context.Context, run 
 	log := logf.FromContext(ctx)
 	jobName := naming.VerifyJobName(run.Status.ClusterName)
 	var job batchv1.Job
-	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: jobName}, &job); err != nil {
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: jobName}, &job); err != nil {
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
 		return false, err
 	}
 	if job.DeletionTimestamp.IsZero() {
-		if err := r.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
 			return false, err
 		}
 		log.Info("Deleted verify Job", "job", jobName, "run", run.Name)
@@ -637,14 +640,17 @@ func (r *RecoveryRunReconciler) ensureVerifyJobDeleted(ctx context.Context, run 
 func (r *RecoveryRunReconciler) ensureClusterDeleted(ctx context.Context, run *v1alpha1.RecoveryRun) (bool, error) {
 	log := logf.FromContext(ctx)
 	var cluster cnpgv1.Cluster
-	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.ClusterName}, &cluster); err != nil {
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.ClusterName}, &cluster); err != nil {
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
 		return false, err
 	}
 	if cluster.DeletionTimestamp.IsZero() {
-		if err := r.Delete(ctx, &cluster); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Delete(ctx, &cluster); err != nil {
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
 			return false, err
 		}
 		log.Info("Deleted quarantine Cluster", "cluster", run.Status.ClusterName, "run", run.Name)

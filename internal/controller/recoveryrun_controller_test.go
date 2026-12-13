@@ -9,6 +9,7 @@ import (
 	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
+	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -16,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -23,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -32,6 +35,56 @@ import (
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 	"github.com/Dusyachkin/cnpg-mint/internal/worker"
 )
+
+type staleCleanupClient struct {
+	client.Client
+	staleCluster   *cnpgv1.Cluster
+	staleJob       *batchv1.Job
+	clusterDeletes int
+	jobDeletes     int
+	deleteNotFound bool
+}
+
+func (c *staleCleanupClient) Get(
+	callCtx context.Context,
+	key client.ObjectKey,
+	obj client.Object,
+	opts ...client.GetOption,
+) error {
+	switch target := obj.(type) {
+	case *cnpgv1.Cluster:
+		if c.staleCluster != nil && key.Namespace == c.staleCluster.Namespace && key.Name == c.staleCluster.Name {
+			c.staleCluster.DeepCopyInto(target)
+			return nil
+		}
+	case *batchv1.Job:
+		if c.staleJob != nil && key.Namespace == c.staleJob.Namespace && key.Name == c.staleJob.Name {
+			c.staleJob.DeepCopyInto(target)
+			return nil
+		}
+	}
+	return c.Client.Get(callCtx, key, obj, opts...)
+}
+
+func (c *staleCleanupClient) Delete(
+	callCtx context.Context,
+	obj client.Object,
+	opts ...client.DeleteOption,
+) error {
+	switch obj.(type) {
+	case *cnpgv1.Cluster:
+		c.clusterDeletes++
+		if c.deleteNotFound {
+			return apierrors.NewNotFound(schema.GroupResource{Group: "postgresql.cnpg.io", Resource: "clusters"}, obj.GetName())
+		}
+	case *batchv1.Job:
+		c.jobDeletes++
+		if c.deleteNotFound {
+			return apierrors.NewNotFound(schema.GroupResource{Group: "batch", Resource: "jobs"}, obj.GetName())
+		}
+	}
+	return c.Client.Delete(callCtx, obj, opts...)
+}
 
 type conflictInjectingClient struct {
 	client.Client
@@ -639,6 +692,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		counter := func() float64 {
 			return testutil.ToFloat64(metrics.RunsTotal.WithLabelValues(
 				policy.Name,
+				ns,
 				string(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded),
 				"succeeded",
 			))
@@ -1330,6 +1384,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 
 		Expect(testutil.ToFloat64(metrics.RunsTotal.WithLabelValues(
 			policy.Name,
+			ns,
 			string(v1alpha1.RecoveryRunPhaseFailed),
 			"failed",
 		))).To(Equal(1.0))
@@ -1446,6 +1501,138 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(reqs).To(ConsistOf(reconcile.Request{
 			NamespacedName: types.NamespacedName{Namespace: ns1, Name: queuedInNS1.Name},
 		}))
+	})
+
+	It("avoids duplicate Cluster and verify Job deletes and logs when informer cache lags behind APIReader", func() {
+		ns := createTestNamespace("run-cleanup-cache-lag")
+		clusterName := "mint-cache-lag-cluster"
+		jobName := naming.VerifyJobName(clusterName)
+
+		cluster := newMinimalCluster(ns, clusterName, "lag-run")
+		// Attach a finalizer so the Cluster stays in Terminating with DeletionTimestamp set after Delete.
+		cluster.Finalizers = []string{"test.cnpg-mint.io/hold-termination"}
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		DeferCleanup(func() {
+			var cur cnpgv1.Cluster
+			if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: clusterName}, &cur); err == nil {
+				cur.Finalizers = nil
+				_ = k8sClient.Update(ctx, &cur)
+				_ = k8sClient.Delete(ctx, &cur)
+			}
+		})
+
+		job := newMinimalJob(ns, jobName, "lag-run")
+		Expect(k8sClient.Create(ctx, job)).To(Succeed())
+
+		staleClient := &staleCleanupClient{
+			Client:       k8sClient,
+			staleCluster: cluster.DeepCopy(),
+			staleJob:     job.DeepCopy(),
+		}
+		reconciler := &RecoveryRunReconciler{
+			Client:    staleClient,
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+		}
+
+		var logs []string
+		logger := funcr.New(func(_, args string) {
+			logs = append(logs, args)
+		}, funcr.Options{})
+		logCtx := logf.IntoContext(ctx, logger)
+
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "lag-run",
+				Namespace: ns,
+			},
+			Status: v1alpha1.RecoveryRunStatus{
+				ClusterName: clusterName,
+			},
+		}
+
+		// Pass 1: issues Delete once for each resource and logs once.
+		gone, err := reconciler.ensureClusterDeleted(logCtx, run)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gone).To(BeFalse())
+		Expect(staleClient.clusterDeletes).To(Equal(1))
+
+		gone, err = reconciler.ensureVerifyJobDeleted(logCtx, run)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gone).To(BeFalse())
+		Expect(staleClient.jobDeletes).To(Equal(1))
+
+		// Pass 2: staleClient.Get still returns pre-delete snapshots with empty DeletionTimestamp,
+		// but APIReader sees live Termination / NotFound so neither Delete nor Info log repeats.
+		gone, err = reconciler.ensureClusterDeleted(logCtx, run)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gone).To(BeFalse())
+		Expect(staleClient.clusterDeletes).To(Equal(1))
+
+		gone, err = reconciler.ensureVerifyJobDeleted(logCtx, run)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gone).To(BeTrue())
+		Expect(staleClient.jobDeletes).To(Equal(1))
+
+		clusterLogCount := 0
+		jobLogCount := 0
+		for _, entry := range logs {
+			if strings.Contains(entry, "Deleted quarantine Cluster") {
+				clusterLogCount++
+			}
+			if strings.Contains(entry, "Deleted verify Job") {
+				jobLogCount++
+			}
+		}
+		Expect(clusterLogCount).To(Equal(1))
+		Expect(jobLogCount).To(Equal(1))
+	})
+
+	It("treats NotFound during Cluster and verify Job Delete as gone without logging deletion", func() {
+		ns := createTestNamespace("run-cleanup-delete-notfound")
+		clusterName := "mint-notfound-cluster"
+		jobName := naming.VerifyJobName(clusterName)
+
+		cluster := newMinimalCluster(ns, clusterName, "notfound-run")
+		job := newMinimalJob(ns, jobName, "notfound-run")
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		Expect(k8sClient.Create(ctx, job)).To(Succeed())
+
+		notFoundClient := &staleCleanupClient{
+			Client:         k8sClient,
+			deleteNotFound: true,
+		}
+		reconciler := &RecoveryRunReconciler{
+			Client:    notFoundClient,
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+		}
+
+		var logs []string
+		logger := funcr.New(func(_, args string) {
+			logs = append(logs, args)
+		}, funcr.Options{})
+		logCtx := logf.IntoContext(ctx, logger)
+
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "notfound-run",
+				Namespace: ns,
+			},
+			Status: v1alpha1.RecoveryRunStatus{
+				ClusterName: clusterName,
+			},
+		}
+
+		gone, err := reconciler.ensureClusterDeleted(logCtx, run)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gone).To(BeTrue())
+
+		gone, err = reconciler.ensureVerifyJobDeleted(logCtx, run)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gone).To(BeTrue())
+
+		Expect(logs).To(BeEmpty())
 	})
 
 	It("treats NotFound as a no-op in removeFinalizer", func() {
