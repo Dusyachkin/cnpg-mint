@@ -39,6 +39,17 @@ linters:
           deny:
             - pkg: sort
               desc: Should be replaced with slices package
+        forbid-cnpg-in-core:
+          files:
+            - "**/internal/worker/**"
+            - "**/internal/rpo/**"
+            - "**/internal/metrics/**"
+            - "**/internal/naming/**"
+            - "**/cmd/worker/**"
+            - "**/api/**"
+          deny:
+            - pkg: github.com/cloudnative-pg
+              desc: Core packages must stay CNPG-agnostic; keep CloudNativePG dependencies confined to internal/cnpg, internal/controller, and cmd/main.go
     gocyclo:
       min-complexity: 20
     revive:
