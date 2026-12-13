@@ -82,6 +82,20 @@ func BuildQuarantineCluster(
 	if len(policy.Spec.Recovery.NodeSelector) > 0 {
 		affinity.NodeSelector = maps.Clone(policy.Spec.Recovery.NodeSelector)
 	}
+	if len(policy.Spec.Recovery.Tolerations) > 0 {
+		affinity.Tolerations = make([]corev1.Toleration, len(policy.Spec.Recovery.Tolerations))
+		for i, tol := range policy.Spec.Recovery.Tolerations {
+			affinity.Tolerations[i] = *tol.DeepCopy()
+		}
+	}
+
+	var imagePullSecrets []cnpgv1.LocalObjectReference
+	if len(policy.Spec.Recovery.ImagePullSecrets) > 0 {
+		imagePullSecrets = make([]cnpgv1.LocalObjectReference, len(policy.Spec.Recovery.ImagePullSecrets))
+		for i, s := range policy.Spec.Recovery.ImagePullSecrets {
+			imagePullSecrets[i] = cnpgv1.LocalObjectReference{Name: s.Name}
+		}
+	}
 
 	cluster := &cnpgv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{
@@ -95,6 +109,7 @@ func BuildQuarantineCluster(
 		Spec: cnpgv1.ClusterSpec{
 			Instances:             1,
 			ImageName:             policy.Spec.Recovery.ImageName,
+			ImagePullSecrets:      imagePullSecrets,
 			EnablePDB:             new(false),
 			EnableSuperuserAccess: new(true),
 			StorageConfiguration:  storageCfg,

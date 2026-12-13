@@ -92,7 +92,7 @@ func (r *RecoveryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	originalStatus = policy.Status.DeepCopy()
 
 	// Prune old terminal RecoveryRuns beyond configured history limits.
-	if err := r.pruneHistory(ctx, &policy, policyRuns); err != nil {
+	if err := r.pruneHistory(ctx, &policy, policyRuns, now); err != nil {
 		log.Error(err, "Failed to prune RecoveryRun history", "policy", policy.Name)
 		return ctrl.Result{}, err
 	}
@@ -306,6 +306,7 @@ func (r *RecoveryPolicyReconciler) pruneHistory(
 	ctx context.Context,
 	policy *v1alpha1.RecoveryPolicy,
 	runs []v1alpha1.RecoveryRun,
+	now time.Time,
 ) error {
 	var succeeded []v1alpha1.RecoveryRun
 	var failed []v1alpha1.RecoveryRun
@@ -319,7 +320,14 @@ func (r *RecoveryPolicyReconciler) pruneHistory(
 		case v1alpha1.RecoveryRunPhaseDrillOnlySucceeded:
 			succeeded = append(succeeded, run)
 		case v1alpha1.RecoveryRunPhaseFailed:
+			if run.Status.RetainUntil != nil && now.Before(run.Status.RetainUntil.Time) {
+				continue
+			}
 			failed = append(failed, run)
+		case "", v1alpha1.RecoveryRunPhasePending, v1alpha1.RecoveryRunPhaseQueued,
+			v1alpha1.RecoveryRunPhaseRestoring, v1alpha1.RecoveryRunPhaseVerifying,
+			v1alpha1.RecoveryRunPhaseCleaningUp:
+			// Active runs are never pruned.
 		}
 	}
 

@@ -3,11 +3,13 @@ package cnpg
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 
 	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
@@ -93,6 +95,10 @@ func BuildVerifyJob(
 		LabelRole:   verifyRoleLabelValue,
 	}
 
+	nodeSelector := resolveVerifyNodeSelector(policy.Spec.Verify.NodeSelector, policy.Spec.Recovery.NodeSelector)
+	tolerations := resolveVerifyTolerations(policy.Spec.Verify.Tolerations, policy.Spec.Recovery.Tolerations)
+	resources := resolveVerifyResources(policy.Spec.Verify.Resources)
+
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      jobName,
@@ -108,6 +114,8 @@ func BuildVerifyJob(
 				Spec: corev1.PodSpec{
 					RestartPolicy:                corev1.RestartPolicyNever,
 					AutomountServiceAccountToken: new(false),
+					NodeSelector:                 nodeSelector,
+					Tolerations:                  tolerations,
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot: new(true),
 						RunAsUser:    new(verifyWorkerUID),
@@ -119,8 +127,9 @@ func BuildVerifyJob(
 					},
 					Containers: []corev1.Container{
 						{
-							Name:  verifyContainerName,
-							Image: workerImage,
+							Name:      verifyContainerName,
+							Image:     workerImage,
+							Resources: resources,
 							SecurityContext: &corev1.SecurityContext{
 								AllowPrivilegeEscalation: new(false),
 								ReadOnlyRootFilesystem:   new(true),
@@ -219,4 +228,49 @@ func BuildVerifyJob(
 	}
 
 	return job, nil
+}
+
+func defaultVerifyResources() corev1.ResourceRequirements {
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("50m"),
+			corev1.ResourceMemory: resource.MustParse("64Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		},
+	}
+}
+
+func resolveVerifyResources(explicit corev1.ResourceRequirements) corev1.ResourceRequirements {
+	if len(explicit.Requests) == 0 && len(explicit.Limits) == 0 && len(explicit.Claims) == 0 {
+		return defaultVerifyResources()
+	}
+	return *explicit.DeepCopy()
+}
+
+func resolveVerifyNodeSelector(verify, recovery map[string]string) map[string]string {
+	if len(verify) > 0 {
+		return maps.Clone(verify)
+	}
+	if len(recovery) > 0 {
+		return maps.Clone(recovery)
+	}
+	return nil
+}
+
+func resolveVerifyTolerations(verify, recovery []corev1.Toleration) []corev1.Toleration {
+	src := verify
+	if len(src) == 0 {
+		src = recovery
+	}
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]corev1.Toleration, len(src))
+	for i, tol := range src {
+		out[i] = *tol.DeepCopy()
+	}
+	return out
 }

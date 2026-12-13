@@ -55,8 +55,15 @@ metrics:
     namespace: ""
     interval: 30s
     scrapeTimeout: 10s
+    honorLabels: false
     additionalLabels: {}
     insecureSkipVerify: true
+  prometheusRule:
+    enabled: false
+    namespace: ""
+    additionalLabels: {}
+    staleThresholdSeconds: 129600
+    additionalRules: []
 
 quarantineNetworkPolicies:
   # Enable opinionated default-deny quarantine NetworkPolicies isolating ephemeral
@@ -77,6 +84,13 @@ quarantineNetworkPolicies:
       - 443
     cidrs: []
     # - 203.0.113.20/32
+    peers: []
+    # - namespaceSelector:
+    #     matchLabels:
+    #       kubernetes.io/metadata.name: storage
+    #   podSelector:
+    #     matchLabels:
+    #       app.kubernetes.io/name: rustfs
   # Optional namespace selector allowed to scrape the manager metrics endpoint.
   metricsIngressNamespaceSelector: {}
   # matchLabels:

@@ -95,6 +95,10 @@ type RecoveryRunStatus struct {
 	// +optional
 	RecoveryCompletedAt *metav1.Time `json:"recoveryCompletedAt,omitempty"`
 
+	// recoveryPointTime is the last recovered transaction timestamp captured from CNPG recovery logs.
+	// +optional
+	RecoveryPointTime *metav1.Time `json:"recoveryPointTime,omitempty"`
+
 	// phaseStartedAt is when the current phase began.
 	// +optional
 	PhaseStartedAt *metav1.Time `json:"phaseStartedAt,omitempty"`
@@ -102,6 +106,10 @@ type RecoveryRunStatus struct {
 	// completedAt is when the RecoveryRun reached a terminal phase.
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+
+	// retainUntil records when retained failed drill resources become eligible for cleanup.
+	// +optional
+	RetainUntil *metav1.Time `json:"retainUntil,omitempty"`
 
 	// drill holds the structured DR verification result.
 	// +optional

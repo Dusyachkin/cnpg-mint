@@ -56,7 +56,6 @@ func (r *Reaper) Start(ctx context.Context) error {
 
 // ReapOnce performs a single timeout enforcement and orphan cleanup pass.
 func (r *Reaper) ReapOnce(ctx context.Context) error {
-	log := logf.FromContext(ctx).WithName("reaper")
 	now := r.now().UTC()
 
 	var baseOpts []client.ListOption
@@ -87,8 +86,28 @@ func (r *Reaper) ReapOnce(ctx context.Context) error {
 	}
 
 	// 1. Enforce timeouts on active (Queued/Restoring/Verifying) RecoveryRuns by transitioning to CleaningUp.
-	for i := range runList.Items {
-		run := &runList.Items[i]
+	if err := r.enforceTimeouts(ctx, runList.Items, policies, now); err != nil {
+		return err
+	}
+
+	// 2. Delete orphaned CNPG Clusters labeled with cnpg-mint.io/run.
+	if err := r.deleteOrphanedClusters(ctx, runs, baseOpts, now); err != nil {
+		return err
+	}
+
+	// 3. Delete orphaned verify Jobs labeled with cnpg-mint.io/run.
+	return r.deleteOrphanedJobs(ctx, runs, baseOpts, now)
+}
+
+func (r *Reaper) enforceTimeouts(
+	ctx context.Context,
+	runs []v1alpha1.RecoveryRun,
+	policies map[types.NamespacedName]*v1alpha1.RecoveryPolicy,
+	now time.Time,
+) error {
+	log := logf.FromContext(ctx).WithName("reaper")
+	for i := range runs {
+		run := &runs[i]
 		if !run.DeletionTimestamp.IsZero() {
 			continue
 		}
@@ -108,11 +127,13 @@ func (r *Reaper) ReapOnce(ctx context.Context) error {
 			continue
 		}
 
+		msg := r.enrichTimeoutDiagnostics(ctx, run, reason)
+
 		run.Status.ObservedGeneration = run.Generation
 		run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
 		run.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseFailed
 		run.Status.PhaseStartedAt = &metav1.Time{Time: now}
-		run.Status.Message = reason
+		run.Status.Message = truncateUTF8(msg, maxStatusMsgBytes)
 		if err := r.Client.Status().Update(ctx, run); err != nil {
 			if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 				return err
@@ -121,8 +142,36 @@ func (r *Reaper) ReapOnce(ctx context.Context) error {
 		}
 		log.Info("Transitioned timed-out RecoveryRun to CleaningUp", "run", run.Name, "reason", reason)
 	}
+	return nil
+}
 
-	// 2. Delete orphaned CNPG Clusters labeled with cnpg-mint.io/run.
+func (r *Reaper) enrichTimeoutDiagnostics(ctx context.Context, run *v1alpha1.RecoveryRun, reason string) string {
+	switch run.Status.Phase {
+	case v1alpha1.RecoveryRunPhaseRestoring:
+		clusterPhase, pods := collectFailureDiagnostics(ctx, r.reader(), run.Namespace, run.Status.ClusterName, "")
+		return formatFailureDiagnostics(reason, clusterPhase, pods)
+	case v1alpha1.RecoveryRunPhaseVerifying:
+		var jobName string
+		if run.Status.ClusterName != "" {
+			jobName = naming.VerifyJobName(run.Status.ClusterName)
+		}
+		clusterPhase, pods := collectFailureDiagnostics(ctx, r.reader(), run.Namespace, run.Status.ClusterName, jobName)
+		return formatFailureDiagnostics(reason, clusterPhase, pods)
+	case "", v1alpha1.RecoveryRunPhasePending, v1alpha1.RecoveryRunPhaseQueued,
+		v1alpha1.RecoveryRunPhaseCleaningUp, v1alpha1.RecoveryRunPhaseDrillOnlySucceeded,
+		v1alpha1.RecoveryRunPhaseFailed:
+		return reason
+	}
+	return reason
+}
+
+func (r *Reaper) deleteOrphanedClusters(
+	ctx context.Context,
+	runs map[types.NamespacedName]*v1alpha1.RecoveryRun,
+	baseOpts []client.ListOption,
+	now time.Time,
+) error {
+	log := logf.FromContext(ctx).WithName("reaper")
 	clusterOpts := append([]client.ListOption{client.HasLabels{naming.LabelRun}}, baseOpts...)
 	var clusters cnpgv1.ClusterList
 	if err := r.Client.List(ctx, &clusters, clusterOpts...); err != nil {
@@ -134,17 +183,28 @@ func (r *Reaper) ReapOnce(ctx context.Context) error {
 			continue
 		}
 		runName := cluster.Labels[naming.LabelRun]
-		if orphan, err := r.isOrphan(ctx, runs, cluster.Namespace, runName); err != nil {
+		orphan, err := r.isOrphan(ctx, runs, cluster.Namespace, runName, now)
+		if err != nil {
 			return err
-		} else if orphan {
-			if err := r.Client.Delete(ctx, cluster); err != nil && !apierrors.IsNotFound(err) {
-				return err
-			}
-			log.Info("Deleted orphaned Cluster", "cluster", cluster.Name, "run", runName)
 		}
+		if !orphan {
+			continue
+		}
+		if err := r.Client.Delete(ctx, cluster); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		log.Info("Deleted orphaned Cluster", "cluster", cluster.Name, "run", runName)
 	}
+	return nil
+}
 
-	// 3. Delete orphaned verify Jobs labeled with cnpg-mint.io/run.
+func (r *Reaper) deleteOrphanedJobs(
+	ctx context.Context,
+	runs map[types.NamespacedName]*v1alpha1.RecoveryRun,
+	baseOpts []client.ListOption,
+	now time.Time,
+) error {
+	log := logf.FromContext(ctx).WithName("reaper")
 	jobOpts := append([]client.ListOption{client.HasLabels{naming.LabelRun}}, baseOpts...)
 	var jobs batchv1.JobList
 	if err := r.Client.List(ctx, &jobs, jobOpts...); err != nil {
@@ -156,45 +216,62 @@ func (r *Reaper) ReapOnce(ctx context.Context) error {
 			continue
 		}
 		runName := job.Labels[naming.LabelRun]
-		if orphan, err := r.isOrphan(ctx, runs, job.Namespace, runName); err != nil {
+		orphan, err := r.isOrphan(ctx, runs, job.Namespace, runName, now)
+		if err != nil {
 			return err
-		} else if orphan {
-			if err := r.Client.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
-				return err
-			}
-			log.Info("Deleted orphaned Job", "job", job.Name, "run", runName)
 		}
+		if !orphan {
+			continue
+		}
+		if err := r.Client.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		log.Info("Deleted orphaned Job", "job", job.Name, "run", runName)
 	}
-
 	return nil
 }
 
 // isOrphan verifies whether a labeled child resource's RecoveryRun is missing (checked via uncached APIReader)
-// or already in a terminal phase, preventing TOCTOU deletion of freshly created active RecoveryRuns.
+// or eligible for cleanup (terminal and past any retainUntil window, or deleting), preventing TOCTOU deletion
+// of freshly created active RecoveryRuns and preserving retained failed drill resources.
 func (r *Reaper) isOrphan(
 	ctx context.Context,
 	runs map[types.NamespacedName]*v1alpha1.RecoveryRun,
 	namespace, runName string,
+	now time.Time,
 ) (bool, error) {
 	if runName == "" {
 		return true, nil
 	}
 	key := types.NamespacedName{Namespace: namespace, Name: runName}
 	if run, exists := runs[key]; exists {
-		return run.Status.Phase.IsTerminal(), nil
-	}
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
+		return isRunCleanupEligible(run, now), nil
 	}
 	var liveRun v1alpha1.RecoveryRun
-	if err := reader.Get(ctx, key, &liveRun); err != nil {
+	if err := r.reader().Get(ctx, key, &liveRun); err != nil {
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
 		return false, err
 	}
-	return liveRun.Status.Phase.IsTerminal(), nil
+	return isRunCleanupEligible(&liveRun, now), nil
+}
+
+func (r *Reaper) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func isRunCleanupEligible(run *v1alpha1.RecoveryRun, now time.Time) bool {
+	if !run.Status.Phase.IsTerminal() {
+		return false
+	}
+	if run.DeletionTimestamp.IsZero() && run.Status.RetainUntil != nil && now.Before(run.Status.RetainUntil.Time) {
+		return false
+	}
+	return true
 }
 
 func (r *Reaper) now() time.Time {
@@ -213,18 +290,21 @@ func checkRunTimeout(run *v1alpha1.RecoveryRun, timeouts v1alpha1.TimeoutsSpec, 
 	case v1alpha1.RecoveryRunPhaseRestoring:
 		recoveryStart := recoveryStartTime(run)
 		if now.Sub(recoveryStart) > timeouts.GetRecoveryTimeout() {
-			return "Recovery timeout exceeded"
+			return recoveryTimeoutMsg
 		}
 		if now.Sub(recoveryStart) > timeouts.GetTotalTimeout() {
-			return "Total timeout exceeded"
+			return totalTimeoutMsg
 		}
 	case v1alpha1.RecoveryRunPhaseVerifying:
 		if now.Sub(phaseStartTime(run)) > timeouts.GetVerifyTimeout() {
-			return "Verification timeout exceeded"
+			return verifyTimeoutMsg
 		}
 		if now.Sub(recoveryStartTime(run)) > timeouts.GetTotalTimeout() {
-			return "Total timeout exceeded"
+			return totalTimeoutMsg
 		}
+	case "", v1alpha1.RecoveryRunPhasePending, v1alpha1.RecoveryRunPhaseCleaningUp,
+		v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, v1alpha1.RecoveryRunPhaseFailed:
+		return ""
 	}
 	return ""
 }

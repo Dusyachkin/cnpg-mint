@@ -37,6 +37,83 @@ helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
   --set 'quarantineNetworkPolicies.objectStore.cidrs[0]=203.0.113.20/32'
 ```
 
+## Upgrading CRDs (`v1alpha1`)
+
+Helm installs manifests from `crds/` only on initial `helm install` and **does not** upgrade or patch existing CustomResourceDefinitions during `helm upgrade`. Before running `helm upgrade` to a newer `v1alpha1` release, apply the updated CRDs with Server-Side Apply:
+
+```bash
+helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.1.3 \
+  | kubectl apply --server-side --force-conflicts -f -
+```
+
+> **Note:** `--force-conflicts` transfers field ownership cleanly if the CRDs were previously installed with client-side `helm install` or `kubectl apply`. If you deploy via ArgoCD, add `ServerSideApply=true` to `spec.syncPolicy.syncOptions` so ArgoCD applies `crds/` updates during sync without hitting the 262 KiB `last-applied-configuration` annotation limit.
+
+### Upgrading from `v0.1.2`
+
+Before upgrading an existing `v0.1.2` installation to `v0.1.3`:
+
+1. **`spec.concurrencyGroup: "default"` serialization:** Existing `RecoveryPolicy` objects created under `v0.1.2` (for example from `config/samples/v1alpha1_recoverypolicy.yaml`) may have `spec.concurrencyGroup: "default"` persisted in etcd. In `v0.1.3`, any non-empty `concurrencyGroup` serializes matching policies to 1 concurrent run. Remove the field from existing policies that do not need cross-policy serialization:
+
+```bash
+kubectl -n cnpg-mint-quarantine patch recoverypolicy <name> --type=json -p='[{"op":"remove","path":"/spec/concurrencyGroup"}]'
+```
+
+2. **Prometheus metric label rename:** All `cnpg_mint_drill_*` metrics renamed the `namespace` label to `policy_namespace` to avoid colliding with Prometheus `namespace` target labels. Update any custom dashboards and alerting rules to reference `policy_namespace`.
+
+## GitOps / ArgoCD Multi-Source (OCI)
+
+To deploy `oci://ghcr.io/dusyachkin/charts/cnpg-mint` from GHCR alongside a Git repository holding your environment `values.yaml`, register the OCI registry prefix in ArgoCD with `enableOCI: "true"` and reference the values repository via `ref: values`.
+
+1. Register the OCI Helm repository (`ghcr.io/dusyachkin/charts/cnpg-mint` via `url: ghcr.io/dusyachkin/charts` + `enableOCI: "true"`):
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ghcr-cnpg-mint-oci
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: repository
+stringData:
+  type: helm
+  name: ghcr-cnpg-mint
+  url: ghcr.io/dusyachkin/charts
+  enableOCI: "true"
+```
+
+2. Create the multi-source ArgoCD `Application` with `ServerSideApply=true` for CRD upgrades:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cnpg-mint
+  namespace: argocd
+spec:
+  project: default
+  sources:
+    - repoURL: ghcr.io/dusyachkin/charts
+      chart: cnpg-mint
+      targetRevision: 0.1.3 # Pin to the target chart version
+      helm:
+        releaseName: cnpg-mint
+        valueFiles:
+          - $values/clusters/prod/cnpg-mint/values.yaml
+    - repoURL: https://github.com/example-org/gitops-repo.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cnpg-mint-quarantine
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+```
+
 ## Quick Start
 
 After installation, create a `RecoveryPolicy` referencing your read-only `ObjectStore`:
@@ -68,6 +145,66 @@ spec:
       - name: orders-non-empty
         database: orders
         query: "SELECT count(*) > 0 FROM orders"
+```
+
+## In-Cluster HTTP S3 (`ObjectStore`)
+
+When your backup archive lives in an in-cluster S3-compatible service (such as RustFS or MinIO over plain HTTP), configure a read-only `Secret` (including `REGION` for S3 request signing) and `ObjectStore` in the quarantine namespace, and grant egress exclusively to those pods via `quarantineNetworkPolicies.objectStore.peers` (never applied to verification worker Jobs).
+
+1. Create the read-only credentials `Secret` and `barmancloud.cnpg.io/v1` `ObjectStore`:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: orders-prod-ro-s3-creds
+  namespace: cnpg-mint-quarantine
+type: Opaque
+stringData:
+  ACCESS_KEY_ID: "REPLACE_WITH_RO_ACCESS_KEY"
+  ACCESS_SECRET_KEY: "REPLACE_WITH_RO_SECRET_KEY"
+  REGION: "us-east-1"
+---
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: orders-prod-ro-store
+  namespace: cnpg-mint-quarantine
+spec:
+  configuration:
+    destinationPath: "s3://prod-pg-backups/orders/"
+    endpointURL: "http://rustfs.storage.svc.cluster.local:9000"
+    s3Credentials:
+      accessKeyId:
+        name: orders-prod-ro-s3-creds
+        key: ACCESS_KEY_ID
+      secretAccessKey:
+        name: orders-prod-ro-s3-creds
+        key: ACCESS_SECRET_KEY
+      region:
+        name: orders-prod-ro-s3-creds
+        key: REGION
+```
+
+2. Allow ephemeral PostgreSQL pods in `cnpg-mint-quarantine` to reach the in-cluster S3 pods on port `9000` in your Helm `values.yaml`:
+
+```yaml
+quarantineNetworkPolicies:
+  enabled: true
+  kubeApiServer:
+    cidrs:
+      - 198.51.100.10/32
+  objectStore:
+    ports:
+      - 9000
+    cidrs: []
+    peers:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: storage
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: rustfs
 ```
 
 ## Uninstalling the Chart
@@ -123,8 +260,14 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 | `metrics.serviceMonitor.namespace` | Optional namespace for `ServiceMonitor` | `""` |
 | `metrics.serviceMonitor.interval` | Scrape interval | `30s` |
 | `metrics.serviceMonitor.scrapeTimeout` | Scrape timeout | `10s` |
+| `metrics.serviceMonitor.honorLabels` | Preserve exported metric labels such as `policy_namespace` without Prometheus prefixing | `false` |
 | `metrics.serviceMonitor.additionalLabels` | Extra labels for `ServiceMonitor` discovery | `{}` |
 | `metrics.serviceMonitor.insecureSkipVerify` | Skip TLS verification on self-signed HTTPS metrics endpoint | `true` |
+| `metrics.prometheusRule.enabled` | Create Prometheus Operator `PrometheusRule` | `false` |
+| `metrics.prometheusRule.namespace` | Optional namespace for `PrometheusRule` | `""` |
+| `metrics.prometheusRule.additionalLabels` | Extra labels for `PrometheusRule` discovery | `{}` |
+| `metrics.prometheusRule.staleThresholdSeconds` | Age threshold in seconds before `CnpgMintDrillStale` fires | `129600` |
+| `metrics.prometheusRule.additionalRules` | Extra alerting/recording rules appended to the `PrometheusRule` group | `[]` |
 
 ### Quarantine NetworkPolicies
 
@@ -138,6 +281,7 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 | `quarantineNetworkPolicies.kubeApiServer.cidrs` | Post-DNAT Kubernetes API server CIDRs | `[]` |
 | `quarantineNetworkPolicies.objectStore.ports` | Object storage egress ports (PG pods only) | `[443]` |
 | `quarantineNetworkPolicies.objectStore.cidrs` | Read-only object storage CIDRs (PG pods only) | `[]` |
+| `quarantineNetworkPolicies.objectStore.peers` | Read-only object storage `NetworkPolicyPeer` selectors (PG pods only) | `[]` |
 | `quarantineNetworkPolicies.metricsIngressNamespaceSelector` | Namespace selector allowed to scrape manager metrics | `{}` |
 
 ### Pod Scheduling, Resources & Security

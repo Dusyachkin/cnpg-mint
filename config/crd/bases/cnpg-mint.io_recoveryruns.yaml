@@ -222,9 +222,19 @@ spec:
                   healthy.
                 format: date-time
                 type: string
+              recoveryPointTime:
+                description: recoveryPointTime is the last recovered transaction timestamp
+                  captured from CNPG recovery logs.
+                format: date-time
+                type: string
               recoveryStartedAt:
                 description: recoveryStartedAt is when the RecoveryRun acquired a
                   slot and started Restoring.
+                format: date-time
+                type: string
+              retainUntil:
+                description: retainUntil records when retained failed drill resources
+                  become eligible for cleanup.
                 format: date-time
                 type: string
               terminalPhase:

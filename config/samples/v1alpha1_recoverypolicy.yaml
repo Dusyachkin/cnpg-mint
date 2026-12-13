@@ -9,7 +9,8 @@ spec:
   schedule: "0 3 * * *"
   suspend: false
   concurrencyPolicy: Forbid
-  concurrencyGroup: default
+  # Optional: serialize DR drills across policies sharing the same group (1 concurrent run per group)
+  # concurrencyGroup: heavy-dbs
   historyLimit:
     successful: 5
     failed: 5

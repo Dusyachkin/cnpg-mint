@@ -44,7 +44,7 @@ func newTestPolicy(namespace, name, schedule string) *v1alpha1.RecoveryPolicy {
 				},
 			},
 			Recovery: v1alpha1.RecoverySpec{
-				ImageName:   "ghcr.io/cloudnative-pg/postgresql:17.2",
+				ImageName:   testPostgresImage,
 				StorageSize: resource.MustParse("10Gi"),
 			},
 		},
@@ -281,5 +281,72 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		Expect(updatedPolicy.Status.LastDrill.RunName).To(Equal("run-fail-new"))
 		Expect(updatedPolicy.Status.LastDrill.LastSuccessAt).NotTo(BeNil())
 		Expect(updatedPolicy.Status.LastDrill.LastSuccessAt.UTC()).To(Equal(tSuccNew))
+	})
+
+	It("does not prune failed RecoveryRuns while retainUntil is in the future even when historyLimit.failed is 0", func() {
+		ns := createTestNamespace("policy-retain-prune")
+		policy := newTestPolicy(ns, "retain-prune-db", "0 2 * * *")
+		policy.Spec.Suspend = true
+		policy.Spec.HistoryLimit = v1alpha1.HistoryLimitSpec{
+			Successful: new(int32(0)),
+			Failed:     new(int32(0)),
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		now := time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)
+		retainUntil := now.Add(30 * time.Minute)
+
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "retained-fail-run",
+				Namespace: ns,
+				Labels:    map[string]string{naming.LabelPolicy: policy.Name},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseFailed
+		run.Status.CompletedAt = &metav1.Time{Time: now.Add(-5 * time.Minute)}
+		run.Status.RetainUntil = &metav1.Time{Time: retainUntil}
+		run.Status.Message = recoveryTimeoutMsg
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		reconciler := &RecoveryPolicyReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Clock:  func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: policy.Name}}
+
+		By("keeping retained failed RecoveryRun while now < retainUntil")
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Name}, &v1alpha1.RecoveryRun{})).To(Succeed())
+
+		By("pruning failed RecoveryRun once now advances past retainUntil")
+		now = retainUntil.Add(time.Minute)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Name}, &v1alpha1.RecoveryRun{}))).To(BeTrue())
+	})
+
+	It("enforces CEL validation rejecting negative retainFailedFor while accepting zero and positive durations", func() {
+		ns := createTestNamespace("policy-retain-cel")
+
+		negPolicy := newTestPolicy(ns, "neg-retain-db", "0 3 * * *")
+		negPolicy.Spec.Recovery.RetainFailedFor = &metav1.Duration{Duration: -5 * time.Minute}
+		err := k8sClient.Create(ctx, negPolicy)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("retainFailedFor must be a non-negative duration"))
+
+		zeroPolicy := newTestPolicy(ns, "zero-retain-db", "0 3 * * *")
+		zeroPolicy.Spec.Recovery.RetainFailedFor = &metav1.Duration{Duration: 0}
+		Expect(k8sClient.Create(ctx, zeroPolicy)).To(Succeed())
+
+		posPolicy := newTestPolicy(ns, "pos-retain-db", "0 3 * * *")
+		posPolicy.Spec.Recovery.RetainFailedFor = &metav1.Duration{Duration: time.Hour}
+		Expect(k8sClient.Create(ctx, posPolicy)).To(Succeed())
 	})
 })

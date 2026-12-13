@@ -28,3 +28,11 @@ jobs:
         run: |
           go mod tidy
           make test
+
+      - name: Verify generated files and go.mod are clean
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --short
+            git diff
+            exit 1
+          fi

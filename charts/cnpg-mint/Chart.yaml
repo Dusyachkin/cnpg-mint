@@ -2,8 +2,8 @@ apiVersion: v2
 name: cnpg-mint
 description: Automated disaster recovery verification operator for CloudNativePG
 type: application
-version: 0.1.2
-appVersion: "v0.1.2"
+version: 0.1.3
+appVersion: "v0.1.3"
 kubeVersion: ">=1.28.0-0"
 icon: https://raw.githubusercontent.com/Dusyachkin/cnpg-mint/main/assets/icon.svg
 home: https://github.com/Dusyachkin/cnpg-mint
@@ -39,9 +39,9 @@ annotations:
       description: Tracks a single ephemeral restore, verification (pg_amcheck + SQL assertions), and cleanup lifecycle.
   artifacthub.io/images: |
     - name: cnpg-mint
-      image: ghcr.io/dusyachkin/cnpg-mint:v0.1.2
+      image: ghcr.io/dusyachkin/cnpg-mint:v0.1.3
     - name: cnpg-mint-worker
-      image: ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.2
+      image: ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.3
   artifacthub.io/links: |
     - name: Documentation
       url: https://github.com/Dusyachkin/cnpg-mint#readme
@@ -51,6 +51,12 @@ annotations:
       url: https://github.com/Dusyachkin/cnpg-mint/blob/main/SECURITY.md
   artifacthub.io/changes: |
     - kind: fixed
-      description: Removed invalid artifacthub.io/alternativeName annotation so Artifact Hub indexes the chart cleanly
+      description: Captured recoveryPointTime during Restoring via full-recovery pod watch to eliminate CNPG 1.30+ RPO collection race
+    - kind: fixed
+      description: Patched finalizer removal and quietly requeued 409 conflicts in CleaningUp without ERROR logs or duplicate run metrics
+    - kind: fixed
+      description: Enforced per-group serialization for non-empty spec.concurrencyGroup while keeping ungrouped policies parallel under --max-concurrent
     - kind: added
-      description: Alpha status notice, compatibility matrix, read-only ObjectStore quickstart examples, and ROADMAP.md
+      description: Support for spec.recovery.{imagePullSecrets,tolerations,retainFailedFor}, spec.verify.{nodeSelector,tolerations,resources} with default limits/requests, sanitized failure diagnostics, quarantineNetworkPolicies.objectStore.peers, metrics.serviceMonitor.honorLabels, and opt-in metrics.prometheusRule
+    - kind: changed
+      description: Renamed cnpg_mint_drill_* collector label from namespace to policy_namespace to avoid Prometheus target label collisions

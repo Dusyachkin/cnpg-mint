@@ -39,7 +39,7 @@ type DrillCollector struct {
 
 // NewDrillCollector creates a DrillCollector backed by the provided client.Reader.
 func NewDrillCollector(reader client.Reader) *DrillCollector {
-	labels := []string{"policy", "namespace"}
+	labels := []string{"policy", "policy_namespace"}
 	return &DrillCollector{
 		reader: reader,
 		drillStatusDesc: prometheus.NewDesc(

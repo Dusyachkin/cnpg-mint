@@ -171,6 +171,14 @@ type RecoverySpec struct {
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
+	// tolerations specifies scheduling tolerations for the quarantine PostgreSQL pod.
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
+	// imagePullSecrets lists Secret names in the quarantine namespace for pulling PostgreSQL and extension images.
+	// +optional
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
 	// sharedPreloadLibraries passes Cluster.spec.postgresql.shared_preload_libraries.
 	// +optional
 	SharedPreloadLibraries []string `json:"sharedPreloadLibraries,omitempty"`
@@ -182,6 +190,20 @@ type RecoverySpec struct {
 	// postgresqlParameters passes additional PostgreSQL GUC parameters.
 	// +optional
 	PostgreSQLParameters map[string]string `json:"postgresqlParameters,omitempty"`
+
+	// retainFailedFor optionally retains the ephemeral quarantine Cluster and verification Job
+	// for post-mortem debugging after a failed RecoveryRun completes.
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="retainFailedFor must be a non-negative duration"
+	// +optional
+	RetainFailedFor *metav1.Duration `json:"retainFailedFor,omitempty"`
+}
+
+// GetRetainFailedFor returns the configured retention duration for failed drills (0 if unset).
+func (r RecoverySpec) GetRetainFailedFor() time.Duration {
+	if r.RetainFailedFor != nil && r.RetainFailedFor.Duration > 0 {
+		return r.RetainFailedFor.Duration
+	}
+	return 0
 }
 
 // AmcheckSpec configures pg_amcheck verification.
@@ -249,6 +271,21 @@ type VerifySpec struct {
 	// +listMapKey=name
 	// +optional
 	Assertions []SQLAssertion `json:"assertions,omitempty"`
+
+	// resources specifies compute requests and limits for the verification worker container.
+	// Defaults to requests (50m CPU, 64Mi memory) and limits (500m CPU, 256Mi memory) when unset.
+	// +optional
+	Resources corev1.ResourceRequirements `json:"resources,omitzero"`
+
+	// nodeSelector constrains scheduling of the verification Job pod.
+	// Falls back to recovery.nodeSelector when unset.
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+
+	// tolerations specifies scheduling tolerations for the verification Job pod.
+	// Falls back to recovery.tolerations when unset.
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 }
 
 // IsEnabled returns whether verification is enabled (defaults to true).
@@ -347,9 +384,9 @@ type RecoveryPolicySpec struct {
 	// +optional
 	ConcurrencyPolicy ConcurrencyPolicy `json:"concurrencyPolicy,omitempty"`
 
-	// concurrencyGroup groups policies sharing a concurrency slot pool.
-	// +kubebuilder:default="default"
-	// +kubebuilder:validation:MinLength=1
+	// concurrencyGroup optionally serializes RecoveryRuns across policies that share the same non-empty group name
+	// (at most one executing run per group, within global --max-concurrent). When empty, runs are only limited by
+	// global --max-concurrent.
 	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	ConcurrencyGroup string `json:"concurrencyGroup,omitempty"`

@@ -72,17 +72,22 @@ spec:
         - protocol: TCP
           port: {{ $.Values.quarantineNetworkPolicies.kubeApiServer.port }}
     {{- end }}
-    {{- with .Values.quarantineNetworkPolicies.objectStore.cidrs }}
+    {{- if or .Values.quarantineNetworkPolicies.objectStore.cidrs .Values.quarantineNetworkPolicies.objectStore.peers }}
     - to:
-        {{- range . }}
+        {{- range .Values.quarantineNetworkPolicies.objectStore.cidrs }}
         - ipBlock:
             cidr: {{ . | quote }}
         {{- end }}
+        {{- with .Values.quarantineNetworkPolicies.objectStore.peers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.quarantineNetworkPolicies.objectStore.ports }}
       ports:
-        {{- range $.Values.quarantineNetworkPolicies.objectStore.ports }}
+        {{- range . }}
         - protocol: TCP
           port: {{ . }}
         {{- end }}
+      {{- end }}
     {{- end }}
 ---
 # Restrict verification worker Jobs strictly to DNS and quarantine PostgreSQL pods.
