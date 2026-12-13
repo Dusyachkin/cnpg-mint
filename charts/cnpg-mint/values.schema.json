@@ -248,6 +248,12 @@
               "items": {
                 "type": "string"
               }
+            },
+            "peers": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
             }
           }
         },

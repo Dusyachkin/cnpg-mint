@@ -200,10 +200,10 @@ kubectl -n cnpg-mint-quarantine get recoverypolicies,recoveryruns
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `cnpg_mint_drill_status` | Gauge | `policy`, `namespace` | Latest drill result (`1` = passed, `0` = failed) |
-| `cnpg_mint_drill_last_success_timestamp_seconds` | Gauge | `policy`, `namespace` | Unix timestamp of the last successful DR drill |
-| `cnpg_mint_drill_rto_seconds` | Gauge | `policy`, `namespace` | Time from restore start to a healthy cluster |
-| `cnpg_mint_drill_rpo_seconds` | Gauge | `policy`, `namespace` | Age of the recovery point from PostgreSQL logs |
+| `cnpg_mint_drill_status` | Gauge | `policy`, `policy_namespace` | Latest drill result (`1` = passed, `0` = failed) |
+| `cnpg_mint_drill_last_success_timestamp_seconds` | Gauge | `policy`, `policy_namespace` | Unix timestamp of the last successful DR drill |
+| `cnpg_mint_drill_rto_seconds` | Gauge | `policy`, `policy_namespace` | Time from restore start to a healthy cluster |
+| `cnpg_mint_drill_rpo_seconds` | Gauge | `policy`, `policy_namespace` | Age of the recovery point from PostgreSQL logs |
 | `cnpg_mint_runs_total` | Counter | `policy`, `phase`, `result` | Total completed `RecoveryRun` transitions (`succeeded` / `failed`) |
 
 > [!NOTE]
