@@ -257,6 +257,21 @@ type VerifySpec struct {
 	// +listMapKey=name
 	// +optional
 	Assertions []SQLAssertion `json:"assertions,omitempty"`
+
+	// resources specifies compute requests and limits for the verification worker container.
+	// Defaults to requests (50m CPU, 64Mi memory) and limits (500m CPU, 256Mi memory) when unset.
+	// +optional
+	Resources corev1.ResourceRequirements `json:"resources,omitzero"`
+
+	// nodeSelector constrains scheduling of the verification Job pod.
+	// Falls back to recovery.nodeSelector when unset.
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+
+	// tolerations specifies scheduling tolerations for the verification Job pod.
+	// Falls back to recovery.tolerations when unset.
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 }
 
 // IsEnabled returns whether verification is enabled (defaults to true).

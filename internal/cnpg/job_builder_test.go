@@ -7,6 +7,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 )
@@ -296,6 +297,216 @@ func TestBuildVerifyJob_Errors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := BuildVerifyJob(tc.policy, tc.run, tc.clusterName, tc.jobName, tc.workerImage); err == nil {
 				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestBuildVerifyJob_SchedulingAndResources(t *testing.T) {
+	defaultResources := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("50m"),
+			corev1.ResourceMemory: resource.MustParse("64Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		},
+	}
+
+	const (
+		workerImage     = "ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.0"
+		testPoolKey     = "pool"
+		testDRPool      = "dr"
+		testVerifyPool  = "verify-pool"
+		testVerifyTaint = "verify-taint"
+	)
+
+	cases := []struct {
+		name               string
+		recoverySelector   map[string]string
+		recoveryTolerate   []corev1.Toleration
+		verifySelector     map[string]string
+		verifyTolerate     []corev1.Toleration
+		verifyResources    corev1.ResourceRequirements
+		mutateAfterBuild   bool
+		checkPSSRestricted bool
+		wantSelector       map[string]string
+		wantTolerations    []corev1.Toleration
+		wantResources      corev1.ResourceRequirements
+	}{
+		{
+			name:             "inherits scheduling from recoverySpec and applies default resources",
+			recoverySelector: map[string]string{testPoolKey: testDRPool},
+			recoveryTolerate: []corev1.Toleration{
+				{Key: testDRPool, Effect: corev1.TaintEffectNoSchedule},
+			},
+			wantSelector: map[string]string{testPoolKey: testDRPool},
+			wantTolerations: []corev1.Toleration{
+				{Key: testDRPool, Effect: corev1.TaintEffectNoSchedule},
+			},
+			wantResources: defaultResources,
+		},
+		{
+			name:             "explicit verifySpec overrides recoverySpec and defaults",
+			recoverySelector: map[string]string{testPoolKey: testDRPool},
+			recoveryTolerate: []corev1.Toleration{
+				{Key: testDRPool, Effect: corev1.TaintEffectNoSchedule},
+			},
+			verifySelector: map[string]string{testPoolKey: testVerifyPool},
+			verifyTolerate: []corev1.Toleration{
+				{Key: testVerifyTaint, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute},
+			},
+			verifyResources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("250m"),
+					corev1.ResourceMemory: resource.MustParse("128Mi"),
+				},
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("1"),
+					corev1.ResourceMemory: resource.MustParse("512Mi"),
+				},
+			},
+			wantSelector: map[string]string{testPoolKey: testVerifyPool},
+			wantTolerations: []corev1.Toleration{
+				{Key: testVerifyTaint, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute},
+			},
+			wantResources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("250m"),
+					corev1.ResourceMemory: resource.MustParse("128Mi"),
+				},
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("1"),
+					corev1.ResourceMemory: resource.MustParse("512Mi"),
+				},
+			},
+		},
+		{
+			name:             "partial resources override preserves nil limits without merging defaults",
+			recoverySelector: nil,
+			recoveryTolerate: nil,
+			verifyResources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("100m"),
+					corev1.ResourceMemory: resource.MustParse("128Mi"),
+				},
+			},
+			wantSelector:    nil,
+			wantTolerations: nil,
+			wantResources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("100m"),
+					corev1.ResourceMemory: resource.MustParse("128Mi"),
+				},
+			},
+		},
+		{
+			name:               "neither verifySpec nor recoverySpec sets scheduling, defaults and PSS remain",
+			recoverySelector:   nil,
+			recoveryTolerate:   nil,
+			checkPSSRestricted: true,
+			wantSelector:       nil,
+			wantTolerations:    nil,
+			wantResources:      defaultResources,
+		},
+		{
+			name:             "mutating verify policy after build does not mutate job",
+			recoverySelector: map[string]string{testPoolKey: testDRPool},
+			recoveryTolerate: []corev1.Toleration{
+				{Key: testDRPool, Effect: corev1.TaintEffectNoSchedule, TolerationSeconds: new(int64(30))},
+			},
+			verifySelector: map[string]string{"zone": "a"},
+			verifyTolerate: []corev1.Toleration{
+				{Key: "verify-node", Effect: corev1.TaintEffectNoSchedule, TolerationSeconds: new(int64(60))},
+			},
+			verifyResources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("200m"),
+					corev1.ResourceMemory: resource.MustParse("256Mi"),
+				},
+			},
+			mutateAfterBuild: true,
+			wantSelector:     map[string]string{"zone": "a"},
+			wantTolerations: []corev1.Toleration{
+				{Key: "verify-node", Effect: corev1.TaintEffectNoSchedule, TolerationSeconds: new(int64(60))},
+			},
+			wantResources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("200m"),
+					corev1.ResourceMemory: resource.MustParse("256Mi"),
+				},
+			},
+		},
+		{
+			name:             "mutating inherited recovery policy after build does not mutate job",
+			recoverySelector: map[string]string{testPoolKey: testDRPool},
+			recoveryTolerate: []corev1.Toleration{
+				{Key: testDRPool, Effect: corev1.TaintEffectNoSchedule, TolerationSeconds: new(int64(45))},
+			},
+			mutateAfterBuild: true,
+			wantSelector:     map[string]string{testPoolKey: testDRPool},
+			wantTolerations: []corev1.Toleration{
+				{Key: testDRPool, Effect: corev1.TaintEffectNoSchedule, TolerationSeconds: new(int64(45))},
+			},
+			wantResources: defaultResources,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy, run := basePolicyAndRun()
+			policy.Spec.Recovery.NodeSelector = tc.recoverySelector
+			policy.Spec.Recovery.Tolerations = tc.recoveryTolerate
+			policy.Spec.Verify.NodeSelector = tc.verifySelector
+			policy.Spec.Verify.Tolerations = tc.verifyTolerate
+			policy.Spec.Verify.Resources = tc.verifyResources
+
+			job, err := BuildVerifyJob(policy, run, "mint-c1", "mint-c1-verify", workerImage)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if tc.mutateAfterBuild {
+				if policy.Spec.Recovery.NodeSelector != nil {
+					policy.Spec.Recovery.NodeSelector[testPoolKey] = "changed-pool"
+				}
+				if len(policy.Spec.Recovery.Tolerations) > 0 {
+					policy.Spec.Recovery.Tolerations[0].Key = "changed-recovery-key"
+					if policy.Spec.Recovery.Tolerations[0].TolerationSeconds != nil {
+						*policy.Spec.Recovery.Tolerations[0].TolerationSeconds = 999
+					}
+				}
+				if policy.Spec.Verify.NodeSelector != nil {
+					policy.Spec.Verify.NodeSelector["zone"] = "changed-zone"
+				}
+				if len(policy.Spec.Verify.Tolerations) > 0 {
+					policy.Spec.Verify.Tolerations[0].Key = "changed-verify-key"
+					if policy.Spec.Verify.Tolerations[0].TolerationSeconds != nil {
+						*policy.Spec.Verify.Tolerations[0].TolerationSeconds = 999
+					}
+				}
+				if policy.Spec.Verify.Resources.Requests != nil {
+					policy.Spec.Verify.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("9")
+				}
+			}
+
+			podSpec := job.Spec.Template.Spec
+			if !reflect.DeepEqual(podSpec.NodeSelector, tc.wantSelector) {
+				t.Errorf("NodeSelector = %v, want %v", podSpec.NodeSelector, tc.wantSelector)
+			}
+			if !reflect.DeepEqual(podSpec.Tolerations, tc.wantTolerations) {
+				t.Errorf("Tolerations = %#v, want %#v", podSpec.Tolerations, tc.wantTolerations)
+			}
+			if len(podSpec.Containers) != 1 {
+				t.Fatalf("len(Containers) = %d, want 1", len(podSpec.Containers))
+			}
+			gotResources := podSpec.Containers[0].Resources
+			if !reflect.DeepEqual(gotResources, tc.wantResources) {
+				t.Errorf("Resources = %#v, want %#v", gotResources, tc.wantResources)
+			}
+			if tc.checkPSSRestricted {
+				assertVerifyJobSecurityContext(t, podSpec, workerImage)
 			}
 		})
 	}
