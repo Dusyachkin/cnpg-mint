@@ -24,7 +24,6 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
-	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	cnpgmintiov1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 	"github.com/Dusyachkin/cnpg-mint/internal/controller"
@@ -45,38 +44,58 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
-// getWatchNamespace returns the namespace(s) the manager should watch for changes.
-// It reads the value from the WATCH_NAMESPACE environment variable.
-// - If WATCH_NAMESPACE is not set, an error is returned
-// - If WATCH_NAMESPACE contains a single namespace, the manager watches that namespace
-// - If WATCH_NAMESPACE contains comma-separated namespaces, the manager watches those namespaces
-func getWatchNamespace() (string, error) {
-	watchNamespaceEnvVar := "WATCH_NAMESPACE"
-	ns, found := os.LookupEnv(watchNamespaceEnvVar)
-	if !found {
-		return "", fmt.Errorf("%s must be set", watchNamespaceEnvVar)
+// parseWatchNamespaces parses and validates the comma-separated WATCH_NAMESPACE value.
+// Empty values and empty comma-separated entries are rejected so the manager can never
+// fall back to cluster-wide watching.
+func parseWatchNamespaces(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, fmt.Errorf("WATCH_NAMESPACE must be non-empty")
 	}
-	return ns, nil
+	seen := make(map[string]struct{})
+	var namespaces []string
+	for part := range strings.SplitSeq(raw, ",") {
+		ns := strings.TrimSpace(part)
+		if ns == "" {
+			return nil, fmt.Errorf("WATCH_NAMESPACE contains an empty namespace entry: %q", raw)
+		}
+		if _, exists := seen[ns]; exists {
+			continue
+		}
+		seen[ns] = struct{}{}
+		namespaces = append(namespaces, ns)
+	}
+	return namespaces, nil
 }
 
-// setupCacheNamespaces configures the cache to watch specific namespace(s).
-// It supports both single namespace ("ns1") and multi-namespace ("ns1,ns2,ns3") formats.
-func setupCacheNamespaces(namespaces string) cache.Options {
-	defaultNamespaces := make(map[string]cache.Config)
-	for ns := range strings.SplitSeq(namespaces, ",") {
-		defaultNamespaces[strings.TrimSpace(ns)] = cache.Config{}
+// getWatchNamespaces returns the validated namespace(s) the manager should watch.
+func getWatchNamespaces() ([]string, error) {
+	const watchNamespaceEnvVar = "WATCH_NAMESPACE"
+	raw, found := os.LookupEnv(watchNamespaceEnvVar)
+	if !found {
+		return nil, fmt.Errorf("%s must be set", watchNamespaceEnvVar)
+	}
+	return parseWatchNamespaces(raw)
+}
+
+// setupCacheNamespaces configures the cache to watch only the specified namespace(s)
+// and strips ManagedFields from cached objects to reduce memory usage.
+func setupCacheNamespaces(namespaces []string) cache.Options {
+	defaultNamespaces := make(map[string]cache.Config, len(namespaces))
+	for _, ns := range namespaces {
+		if ns == "" {
+			continue
+		}
+		defaultNamespaces[ns] = cache.Config{}
 	}
 	return cache.Options{
 		DefaultNamespaces: defaultNamespaces,
+		DefaultTransform:  cache.TransformStripManagedFields(),
 	}
 }
 
-// nolint:gocyclo
 func main() {
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
-	var webhookCertPath, webhookCertName, webhookCertKey string
-	var webhookPort int
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
@@ -93,17 +112,12 @@ func main() {
 			"Enabling this will ensure there is only one active controller manager.")
 	flag.BoolVar(&secureMetrics, "metrics-secure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
-	flag.StringVar(&webhookCertPath, "webhook-cert-path", "", "The directory that contains the webhook certificate.")
-	flag.StringVar(&webhookCertName, "webhook-cert-name", "tls.crt", "The name of the webhook certificate file.")
-	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
-	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port the webhook server listens on. "+
-		"Defaults to 9443. Set -1 to disable the webhook server.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
-		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+		"If set, HTTP/2 will be enabled for the metrics server.")
 	flag.IntVar(&maxConcurrent, "max-concurrent", 1,
 		"Maximum number of RecoveryRuns executing concurrently in the quarantine namespace.")
 	flag.StringVar(&workerImage, "worker-image", "ghcr.io/dusyachkin/cnpg-mint-worker:latest",
@@ -111,7 +125,7 @@ func main() {
 	flag.DurationVar(&reaperInterval, "reaper-interval", time.Minute,
 		"Interval between Reaper timeout enforcement and orphan cleanup cycles.")
 	opts := zap.Options{
-		Development: true,
+		Development: false,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -132,24 +146,6 @@ func main() {
 	if !enableHTTP2 {
 		tlsOpts = append(tlsOpts, disableHTTP2)
 	}
-
-	// Initial webhook TLS options
-	webhookTLSOpts := tlsOpts
-	webhookServerOptions := webhook.Options{
-		TLSOpts: webhookTLSOpts,
-		Port:    webhookPort,
-	}
-
-	if len(webhookCertPath) > 0 {
-		setupLog.Info("Initializing webhook certificate watcher using provided certificates",
-			"webhook-cert-path", webhookCertPath, "webhook-cert-name", webhookCertName, "webhook-cert-key", webhookCertKey)
-
-		webhookServerOptions.CertDir = webhookCertPath
-		webhookServerOptions.CertName = webhookCertName
-		webhookServerOptions.KeyName = webhookCertKey
-	}
-
-	webhookServer := webhook.NewServer(webhookServerOptions)
 
 	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'. The Metrics options configure the server.
 	// More info:
@@ -183,37 +179,23 @@ func main() {
 
 	// Get the namespace(s) for namespace-scoped mode from WATCH_NAMESPACE environment variable.
 	// The manager will only watch and manage resources in the specified namespace(s).
-	watchNamespace, err := getWatchNamespace()
+	watchNamespaces, err := getWatchNamespaces()
 	if err != nil {
-		setupLog.Error(err, "Unable to get WATCH_NAMESPACE, "+
-			"the manager will watch and manage resources in all namespaces")
+		setupLog.Error(err, "Failed to resolve WATCH_NAMESPACE")
 		os.Exit(1)
 	}
 
-	// Configure manager options for namespace-scoped mode
+	// Configure manager options for namespace-scoped mode.
 	mgrOptions := ctrl.Options{
-		Scheme:                 scheme,
-		Metrics:                metricsServerOptions,
-		WebhookServer:          webhookServer,
-		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "cf377f5f.cnpg-mint.io",
-		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-		// when the Manager ends. This requires the binary to immediately end when the
-		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-		// speeds up voluntary leader transitions as the new leader don't have to wait
-		// LeaseDuration time first.
-		//
-		// In the default scaffold provided, the program ends immediately after
-		// the manager stops, so would be fine to enable this option. However,
-		// if you are doing or is intended to do any operation such as perform cleanups
-		// after the manager stops then its usage might be unsafe.
-		// LeaderElectionReleaseOnCancel: true,
+		Scheme:                        scheme,
+		Metrics:                       metricsServerOptions,
+		HealthProbeBindAddress:        probeAddr,
+		LeaderElection:                enableLeaderElection,
+		LeaderElectionID:              "cf377f5f.cnpg-mint.io",
+		LeaderElectionReleaseOnCancel: true,
+		Cache:                         setupCacheNamespaces(watchNamespaces),
 	}
-
-	// Configure cache to watch namespace(s) specified in WATCH_NAMESPACE
-	mgrOptions.Cache = setupCacheNamespaces(watchNamespace)
-	setupLog.Info("Watching namespace(s)", "namespaces", watchNamespace)
+	setupLog.Info("Watching namespace(s)", "namespaces", strings.Join(watchNamespaces, ","))
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), mgrOptions)
 	if err != nil {
@@ -252,8 +234,8 @@ func main() {
 	}
 
 	reaperNamespace := ""
-	if !strings.Contains(watchNamespace, ",") {
-		reaperNamespace = strings.TrimSpace(watchNamespace)
+	if len(watchNamespaces) == 1 {
+		reaperNamespace = watchNamespaces[0]
 	}
 	if err := mgr.Add(&controller.Reaper{
 		Client:    mgr.GetClient(),
