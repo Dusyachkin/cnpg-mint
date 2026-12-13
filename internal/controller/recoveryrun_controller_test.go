@@ -17,9 +17,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
@@ -1402,5 +1406,103 @@ var _ = Describe("RecoveryRun Controller", func() {
 		_, err = reconciler.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &v1alpha1.RecoveryRun{}))).To(BeTrue())
+	})
+
+	It("enqueues only same-namespace Queued RecoveryRuns in enqueueQueuedOnTerminal", func() {
+		ns1 := createTestNamespace("run-enqueue-1")
+		ns2 := createTestNamespace("run-enqueue-2")
+
+		createRunWithPhase := func(ns, name string, phase v1alpha1.RecoveryRunPhase) *v1alpha1.RecoveryRun {
+			r := &v1alpha1.RecoveryRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: ns,
+				},
+				Spec: v1alpha1.RecoveryRunSpec{
+					PolicyRef: corev1.LocalObjectReference{Name: "some-policy"},
+				},
+			}
+			Expect(k8sClient.Create(ctx, r)).To(Succeed())
+			r.Status.Phase = phase
+			Expect(k8sClient.Status().Update(ctx, r)).To(Succeed())
+			return r
+		}
+
+		queuedInNS1 := createRunWithPhase(ns1, "queued-ns1", v1alpha1.RecoveryRunPhaseQueued)
+		restoringInNS1 := createRunWithPhase(ns1, "restoring-ns1", v1alpha1.RecoveryRunPhaseRestoring)
+		terminalInNS1 := createRunWithPhase(ns1, "done-ns1", v1alpha1.RecoveryRunPhaseDrillOnlySucceeded)
+		_ = createRunWithPhase(ns2, "queued-ns2", v1alpha1.RecoveryRunPhaseQueued)
+
+		reconciler := &RecoveryRunReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+		}
+
+		// Non-terminal trigger produces no requests.
+		Expect(reconciler.enqueueQueuedOnTerminal(ctx, restoringInNS1)).To(BeNil())
+
+		// Terminal trigger enqueues only the Queued run in ns1.
+		reqs := reconciler.enqueueQueuedOnTerminal(ctx, terminalInNS1)
+		Expect(reqs).To(ConsistOf(reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: ns1, Name: queuedInNS1.Name},
+		}))
+	})
+
+	It("treats NotFound as a no-op in removeFinalizer", func() {
+		ns := createTestNamespace("run-finalizer-notfound")
+		reconciler := &RecoveryRunReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+		}
+
+		ghost := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "nonexistent-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+		}
+		conflicted, err := reconciler.removeFinalizer(ctx, ghost)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conflicted).To(BeFalse())
+	})
+
+	It("streams pod logs through KubeClient when PodLogStreamer is nil", func() {
+		fakeClient := k8sfake.NewClientset()
+		reconciler := &RecoveryRunReconciler{
+			Client:     k8sClient,
+			KubeClient: fakeClient,
+			Scheme:     k8sClient.Scheme(),
+		}
+
+		stream, err := reconciler.streamPodLogs(ctx, "default", "sample-pod", "full-recovery")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stream).NotTo(BeNil())
+		data, readErr := io.ReadAll(stream)
+		Expect(readErr).NotTo(HaveOccurred())
+		Expect(string(data)).To(Equal("fake logs"))
+		Expect(stream.Close()).To(Succeed())
+	})
+
+	It("registers RecoveryRunReconciler and RecoveryPolicyReconciler with a controller-runtime Manager", func() {
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme: scheme.Scheme,
+			Metrics: metricsserver.Options{
+				BindAddress: "0",
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect((&RecoveryRunReconciler{
+			Client:        mgr.GetClient(),
+			APIReader:     mgr.GetAPIReader(),
+			Scheme:        mgr.GetScheme(),
+			MaxConcurrent: 1,
+		}).SetupWithManager(mgr)).To(Succeed())
+
+		Expect((&RecoveryPolicyReconciler{
+			Client: mgr.GetClient(),
+			Scheme: mgr.GetScheme(),
+		}).SetupWithManager(mgr)).To(Succeed())
 	})
 })

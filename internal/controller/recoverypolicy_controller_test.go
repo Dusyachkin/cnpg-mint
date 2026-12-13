@@ -331,4 +331,22 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Name}, &v1alpha1.RecoveryRun{}))).To(BeTrue())
 	})
+
+	It("enforces CEL validation rejecting negative retainFailedFor while accepting zero and positive durations", func() {
+		ns := createTestNamespace("policy-retain-cel")
+
+		negPolicy := newTestPolicy(ns, "neg-retain-db", "0 3 * * *")
+		negPolicy.Spec.Recovery.RetainFailedFor = &metav1.Duration{Duration: -5 * time.Minute}
+		err := k8sClient.Create(ctx, negPolicy)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("retainFailedFor must be a non-negative duration"))
+
+		zeroPolicy := newTestPolicy(ns, "zero-retain-db", "0 3 * * *")
+		zeroPolicy.Spec.Recovery.RetainFailedFor = &metav1.Duration{Duration: 0}
+		Expect(k8sClient.Create(ctx, zeroPolicy)).To(Succeed())
+
+		posPolicy := newTestPolicy(ns, "pos-retain-db", "0 3 * * *")
+		posPolicy.Spec.Recovery.RetainFailedFor = &metav1.Duration{Duration: time.Hour}
+		Expect(k8sClient.Create(ctx, posPolicy)).To(Succeed())
+	})
 })
