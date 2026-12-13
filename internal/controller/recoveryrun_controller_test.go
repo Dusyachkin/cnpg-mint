@@ -1,25 +1,81 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 	"github.com/Dusyachkin/cnpg-mint/internal/cnpg"
+	"github.com/Dusyachkin/cnpg-mint/internal/metrics"
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 	"github.com/Dusyachkin/cnpg-mint/internal/worker"
 )
+
+type conflictInjectingClient struct {
+	client.Client
+	statusUpdateConflicts int
+	patchConflicts        int
+}
+
+func (c *conflictInjectingClient) Status() client.SubResourceWriter {
+	return &conflictInjectingStatusWriter{
+		SubResourceWriter: c.Client.Status(),
+		parent:            c,
+	}
+}
+
+func (c *conflictInjectingClient) Patch(
+	callCtx context.Context,
+	obj client.Object,
+	patch client.Patch,
+	opts ...client.PatchOption,
+) error {
+	if c.patchConflicts > 0 {
+		c.patchConflicts--
+		return apierrors.NewConflict(
+			v1alpha1.GroupVersion.WithResource("recoveryruns").GroupResource(),
+			obj.GetName(),
+			errors.New("injected patch conflict"),
+		)
+	}
+	return c.Client.Patch(callCtx, obj, patch, opts...)
+}
+
+type conflictInjectingStatusWriter struct {
+	client.SubResourceWriter
+	parent *conflictInjectingClient
+}
+
+func (w *conflictInjectingStatusWriter) Update(
+	callCtx context.Context,
+	obj client.Object,
+	opts ...client.SubResourceUpdateOption,
+) error {
+	if w.parent.statusUpdateConflicts > 0 {
+		w.parent.statusUpdateConflicts--
+		return apierrors.NewConflict(
+			v1alpha1.GroupVersion.WithResource("recoveryruns").GroupResource(),
+			obj.GetName(),
+			errors.New("injected status update conflict"),
+		)
+	}
+	return w.SubResourceWriter.Update(callCtx, obj, opts...)
+}
 
 var _ = Describe("RecoveryRun Controller", func() {
 	It("drives a full happy path Pending -> Queued -> Restoring -> Verifying -> CleaningUp -> DrillOnlySucceeded", func() {
@@ -533,5 +589,155 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, reqA2.NamespacedName, runA2)).To(Succeed())
 		Expect(runA2.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+	})
+
+	It("handles 409 Conflict quietly during CleaningUp without error or double-counting metrics", func() {
+		ns := createTestNamespace("run-conflict-cleanup")
+		policy := newTestPolicy(ns, "conflict-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		metrics.RunsTotal.Reset()
+		DeferCleanup(metrics.RunsTotal.Reset)
+
+		now := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "conflict-db-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
+		run.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		run.Status.ClusterName = naming.ClusterName(policy.Name, run.Name)
+		run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		conflictClient := &conflictInjectingClient{
+			Client: k8sClient,
+		}
+		reconciler := &RecoveryRunReconciler{
+			Client:        conflictClient,
+			APIReader:     conflictClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+		counter := func() float64 {
+			return testutil.ToFloat64(metrics.RunsTotal.WithLabelValues(
+				policy.Name,
+				string(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded),
+				"succeeded",
+			))
+		}
+
+		By("Pass 1: 409 Conflict on Status().Update requeues quietly without incrementing RunsTotal")
+		conflictClient.statusUpdateConflicts = 1
+		res, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(conflictClient.statusUpdateConflicts).To(Equal(0))
+		Expect(counter()).To(Equal(0.0))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(controllerutil.ContainsFinalizer(run, naming.FinalizerName)).To(BeTrue())
+
+		By("Pass 2: Status update succeeds, 409 Conflict on finalizer Patch requeues quietly with RunsTotal == 1")
+		conflictClient.patchConflicts = 1
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(conflictClient.patchConflicts).To(Equal(0))
+		Expect(counter()).To(Equal(1.0))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
+		Expect(controllerutil.ContainsFinalizer(run, naming.FinalizerName)).To(BeTrue())
+
+		By("Pass 3: terminal branch removes finalizer via Patch without double-counting RunsTotal")
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeZero())
+		Expect(counter()).To(Equal(1.0))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(controllerutil.ContainsFinalizer(run, naming.FinalizerName)).To(BeFalse())
+	})
+
+	It("handles 409 Conflict quietly in transitionToCleaningUp and terminal finalizer removal", func() {
+		ns := createTestNamespace("run-conflict-transition")
+		policy := newTestPolicy(ns, "transition-conflict-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		metrics.RunsTotal.Reset()
+		DeferCleanup(metrics.RunsTotal.Reset)
+
+		now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "transition-conflict-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		run.Status.ClusterName = naming.ClusterName(policy.Name, run.Name)
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: now.Add(-2 * time.Hour)}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: now.Add(-2 * time.Hour)}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		conflictClient := &conflictInjectingClient{
+			Client: k8sClient,
+		}
+		reconciler := &RecoveryRunReconciler{
+			Client:        conflictClient,
+			APIReader:     conflictClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		By("requeuing quietly on 409 Conflict inside transitionToCleaningUp")
+		conflictClient.statusUpdateConflicts = 1
+		res, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(conflictClient.statusUpdateConflicts).To(Equal(0))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+
+		By("requeuing quietly on 409 Conflict during terminal-branch finalizer removal")
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseFailed
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		conflictClient.patchConflicts = 1
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(conflictClient.patchConflicts).To(Equal(0))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(controllerutil.ContainsFinalizer(run, naming.FinalizerName)).To(BeTrue())
+
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeZero())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(controllerutil.ContainsFinalizer(run, naming.FinalizerName)).To(BeFalse())
 	})
 })

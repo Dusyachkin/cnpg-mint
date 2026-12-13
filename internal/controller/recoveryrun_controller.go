@@ -77,11 +77,12 @@ func (r *RecoveryRunReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// Terminal runs need no further work, except removing any lingering finalizer.
 	if run.Status.Phase.IsTerminal() {
-		if controllerutil.ContainsFinalizer(&run, naming.FinalizerName) {
-			controllerutil.RemoveFinalizer(&run, naming.FinalizerName)
-			if err := r.Update(ctx, &run); err != nil {
-				return ctrl.Result{}, err
-			}
+		conflicted, err := r.removeFinalizer(ctx, &run)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if conflicted {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 		return ctrl.Result{}, nil
 	}
@@ -494,6 +495,9 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 	}
 
 	if err := r.Status().Update(ctx, run); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -503,15 +507,34 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 	}
 	metrics.RecordRunResult(run.Spec.PolicyRef.Name, string(terminalPhase), resultLabel)
 
-	if controllerutil.ContainsFinalizer(run, naming.FinalizerName) {
-		controllerutil.RemoveFinalizer(run, naming.FinalizerName)
-		if err := r.Update(ctx, run); err != nil {
-			return ctrl.Result{}, err
-		}
+	conflicted, err := r.removeFinalizer(ctx, run)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if conflicted {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
 	log.Info("Completed RecoveryRun", "run", run.Name, "policy", run.Spec.PolicyRef.Name, "phase", terminalPhase)
 	return ctrl.Result{}, nil
+}
+
+func (r *RecoveryRunReconciler) removeFinalizer(ctx context.Context, run *v1alpha1.RecoveryRun) (bool, error) {
+	if !controllerutil.ContainsFinalizer(run, naming.FinalizerName) {
+		return false, nil
+	}
+	base := run.DeepCopy()
+	controllerutil.RemoveFinalizer(run, naming.FinalizerName)
+	if err := r.Patch(ctx, run, client.MergeFrom(base)); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		if apierrors.IsConflict(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, nil
 }
 
 func (r *RecoveryRunReconciler) ensureVerifyJobDeleted(ctx context.Context, run *v1alpha1.RecoveryRun) (bool, error) {
@@ -565,6 +588,9 @@ func (r *RecoveryRunReconciler) transitionToCleaningUp(
 	run.Status.Message = truncateUTF8(message, maxStatusMsgBytes)
 
 	if err := r.Status().Update(ctx, run); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: time.Second}, nil
