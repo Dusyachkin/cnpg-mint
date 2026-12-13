@@ -390,6 +390,10 @@ func (in *RecoveryRunStatus) DeepCopyInto(out *RecoveryRunStatus) {
 		in, out := &in.RecoveryCompletedAt, &out.RecoveryCompletedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.RecoveryPointTime != nil {
+		in, out := &in.RecoveryPointTime, &out.RecoveryPointTime
+		*out = (*in).DeepCopy()
+	}
 	if in.PhaseStartedAt != nil {
 		in, out := &in.PhaseStartedAt, &out.PhaseStartedAt
 		*out = (*in).DeepCopy()

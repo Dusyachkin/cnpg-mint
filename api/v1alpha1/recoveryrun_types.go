@@ -95,6 +95,10 @@ type RecoveryRunStatus struct {
 	// +optional
 	RecoveryCompletedAt *metav1.Time `json:"recoveryCompletedAt,omitempty"`
 
+	// recoveryPointTime is the last recovered transaction timestamp captured from CNPG recovery logs.
+	// +optional
+	RecoveryPointTime *metav1.Time `json:"recoveryPointTime,omitempty"`
+
 	// phaseStartedAt is when the current phase began.
 	// +optional
 	PhaseStartedAt *metav1.Time `json:"phaseStartedAt,omitempty"`
