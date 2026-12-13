@@ -186,7 +186,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 				Labels: map[string]string{
 					"job-name":      jobName,
 					naming.LabelRun: run.Name,
-					cnpg.LabelRole:  "verify",
+					cnpg.LabelRole:  verifyContainerName,
 				},
 			},
 			Spec: corev1.PodSpec{
@@ -774,7 +774,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
-		cluster.Status.Phase = "Setting up primary"
+		cluster.Status.Phase = testClusterPhaseSettingUp
 		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
 
 		recoveryPod := &corev1.Pod{
@@ -884,7 +884,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
-		cluster.Status.Phase = "Setting up primary"
+		cluster.Status.Phase = testClusterPhaseSettingUp
 		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
 
 		pendingPod := &corev1.Pod{
@@ -1085,5 +1085,322 @@ var _ = Describe("RecoveryRun Controller", func() {
 		restoringRun.Status.RecoveryPointTime = &now
 		Expect(k8sClient.Status().Update(ctx, restoringRun)).To(Succeed())
 		Expect(reconciler.mapFullRecoveryPodToRun(ctx, podForRestoring)).To(BeEmpty())
+	})
+
+	It("enriches failure message with sanitized cluster phase and pod container reasons on recovery timeout", func() {
+		ns := createTestNamespace("run-diag-timeout")
+		policy := newTestPolicy(ns, "diag-db", "0 3 * * *")
+		policy.Spec.Timeouts = v1alpha1.TimeoutsSpec{
+			Recovery: &metav1.Duration{Duration: 5 * time.Minute},
+			Total:    &metav1.Duration{Duration: 30 * time.Minute},
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		startTime := time.Date(2026, 6, 1, 11, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "diag-db-timeout-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		cluster.Status.Phase = testClusterPhaseSettingUp
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+		recoveryPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterName + "-1-full-recovery-pull1",
+				Namespace: ns,
+				Labels: map[string]string{
+					cnpgClusterLabel: clusterName,
+					cnpgJobRoleLabel: fullRecoveryJobRole,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{
+					{
+						Name:  fullRecoveryJobRole,
+						Image: testPostgresImage,
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, recoveryPod)).To(Succeed())
+		recoveryPod.Status.Phase = corev1.PodPending
+		recoveryPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: fullRecoveryJobRole,
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{
+						Reason:  testReasonImagePullBackOff,
+						Message: "secret registry-token=super-sensitive-value denied",
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, recoveryPod)).To(Succeed())
+
+		now := startTime.Add(10 * time.Minute)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run.Status.Message).To(ContainSubstring(recoveryTimeoutMsg))
+		Expect(run.Status.Message).To(ContainSubstring(testClusterPhaseSettingUp))
+		Expect(run.Status.Message).To(ContainSubstring(testReasonImagePullBackOff))
+		Expect(run.Status.Message).NotTo(ContainSubstring("super-sensitive-value"))
+		Expect(run.Status.Message).NotTo(ContainSubstring("registry-token"))
+	})
+
+	It("enriches generic verification Job failure message with sanitized pod diagnostics", func() {
+		ns := createTestNamespace("run-diag-verify")
+		policy := newTestPolicy(ns, "diag-verify-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		startTime := time.Date(2026, 6, 1, 11, 30, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "diag-verify-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		jobName := naming.VerifyJobName(clusterName)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseVerifying
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		job := newMinimalJob(ns, jobName, run.Name)
+		Expect(k8sClient.Create(ctx, job)).To(Succeed())
+		job.Status.Failed = 1
+		Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+
+		verifyPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      jobName + "-pod",
+				Namespace: ns,
+				Labels: map[string]string{
+					"job-name":      jobName,
+					naming.LabelRun: run.Name,
+					cnpg.LabelRole:  verifyContainerName,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{
+					{
+						Name:  verifyContainerName,
+						Image: testWorkerImage,
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, verifyPod)).To(Succeed())
+		verifyPod.Status.Phase = corev1.PodFailed
+		verifyPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: verifyContainerName,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:   testReasonOOMKilled,
+						ExitCode: 137,
+						Message:  "non-json crash detail with pii=123",
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, verifyPod)).To(Succeed())
+
+		now := startTime.Add(time.Minute)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run.Status.Message).To(ContainSubstring(genericVerifyFailureMsg))
+		Expect(run.Status.Message).To(ContainSubstring(testReasonOOMKilled + "(exit=137)"))
+		Expect(run.Status.Message).NotTo(ContainSubstring("pii=123"))
+	})
+
+	It("retains failed Cluster and Job until retainUntil when retainFailedFor is set, freeing slot and finalizer", func() {
+		ns := createTestNamespace("run-retain-failed")
+		policy := newTestPolicy(ns, "retain-db", "0 3 * * *")
+		policy.Spec.Recovery.RetainFailedFor = &metav1.Duration{Duration: time.Hour}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		metrics.RunsTotal.Reset()
+		DeferCleanup(metrics.RunsTotal.Reset)
+
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "retain-db-failed-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		jobName := naming.VerifyJobName(clusterName)
+
+		cluster := newMinimalCluster(ns, clusterName, run.Name)
+		job := newMinimalJob(ns, jobName, run.Name)
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		Expect(k8sClient.Create(ctx, job)).To(Succeed())
+
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
+		run.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseFailed
+		run.Status.ClusterName = clusterName
+		run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+		run.Status.Message = recoveryTimeoutMsg
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		res, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run.Status.Phase.IsExecuting()).To(BeFalse())
+		Expect(run.Status.RetainUntil).NotTo(BeNil())
+		Expect(run.Status.RetainUntil.UTC()).To(Equal(now.Add(time.Hour)))
+		Expect(controllerutil.ContainsFinalizer(run, naming.FinalizerName)).To(BeFalse())
+
+		Expect(testutil.ToFloat64(metrics.RunsTotal.WithLabelValues(
+			policy.Name,
+			string(v1alpha1.RecoveryRunPhaseFailed),
+			"failed",
+		))).To(Equal(1.0))
+
+		// Both Cluster and verify Job must remain alive for post-mortem debugging.
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: clusterName}, &cnpgv1.Cluster{})).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: jobName}, &batchv1.Job{})).To(Succeed())
+	})
+
+	It("deletes Cluster and Job immediately when a failed RecoveryRun is manually deleted despite retainFailedFor", func() {
+		ns := createTestNamespace("run-retain-delete")
+		policy := newTestPolicy(ns, "retain-del-db", "0 3 * * *")
+		policy.Spec.Recovery.RetainFailedFor = &metav1.Duration{Duration: time.Hour}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		now := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "retain-del-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		jobName := naming.VerifyJobName(clusterName)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseVerifying
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: now}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		cluster := newMinimalCluster(ns, clusterName, run.Name)
+		job := newMinimalJob(ns, jobName, run.Name)
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		Expect(k8sClient.Create(ctx, job)).To(Succeed())
+
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		// Manually delete the active RecoveryRun; finalizer keeps it alive until cleanup finishes.
+		Expect(k8sClient.Delete(ctx, run)).To(Succeed())
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.DeletionTimestamp.IsZero()).To(BeFalse())
+
+		// Pass 1: transitions deleted run to CleaningUp (TerminalPhase=Failed).
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run.Status.RetainUntil).To(BeNil())
+
+		// Pass 2: deletes Cluster and Job immediately instead of retaining them.
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: clusterName}, &cnpgv1.Cluster{}))).To(BeTrue())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: jobName}, &batchv1.Job{}))).To(BeTrue())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.RetainUntil).To(BeNil())
+
+		// Pass 3: observes both gone, removes finalizer, and RecoveryRun disappears from API server.
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &v1alpha1.RecoveryRun{}))).To(BeTrue())
 	})
 })

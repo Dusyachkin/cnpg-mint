@@ -190,6 +190,20 @@ type RecoverySpec struct {
 	// postgresqlParameters passes additional PostgreSQL GUC parameters.
 	// +optional
 	PostgreSQLParameters map[string]string `json:"postgresqlParameters,omitempty"`
+
+	// retainFailedFor optionally retains the ephemeral quarantine Cluster and verification Job
+	// for post-mortem debugging after a failed RecoveryRun completes.
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="retainFailedFor must be a non-negative duration"
+	// +optional
+	RetainFailedFor *metav1.Duration `json:"retainFailedFor,omitempty"`
+}
+
+// GetRetainFailedFor returns the configured retention duration for failed drills (0 if unset).
+func (r RecoverySpec) GetRetainFailedFor() time.Duration {
+	if r.RetainFailedFor != nil && r.RetainFailedFor.Duration > 0 {
+		return r.RetainFailedFor.Duration
+	}
+	return 0
 }
 
 // AmcheckSpec configures pg_amcheck verification.

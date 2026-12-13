@@ -232,6 +232,11 @@ spec:
                   slot and started Restoring.
                 format: date-time
                 type: string
+              retainUntil:
+                description: retainUntil records when retained failed drill resources
+                  become eligible for cleanup.
+                format: date-time
+                type: string
               terminalPhase:
                 description: terminalPhase records the target terminal phase while
                   CleaningUp runs.

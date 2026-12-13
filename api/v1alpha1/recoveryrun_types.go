@@ -107,6 +107,10 @@ type RecoveryRunStatus struct {
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 
+	// retainUntil records when retained failed drill resources become eligible for cleanup.
+	// +optional
+	RetainUntil *metav1.Time `json:"retainUntil,omitempty"`
+
 	// drill holds the structured DR verification result.
 	// +optional
 	Drill *DrillStatus `json:"drill,omitempty"`

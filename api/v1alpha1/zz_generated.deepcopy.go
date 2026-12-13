@@ -402,6 +402,10 @@ func (in *RecoveryRunStatus) DeepCopyInto(out *RecoveryRunStatus) {
 		in, out := &in.CompletedAt, &out.CompletedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.RetainUntil != nil {
+		in, out := &in.RetainUntil, &out.RetainUntil
+		*out = (*in).DeepCopy()
+	}
 	if in.Drill != nil {
 		in, out := &in.Drill, &out.Drill
 		*out = new(DrillStatus)
@@ -473,6 +477,11 @@ func (in *RecoverySpec) DeepCopyInto(out *RecoverySpec) {
 		for key, val := range *in {
 			(*out)[key] = val
 		}
+	}
+	if in.RetainFailedFor != nil {
+		in, out := &in.RetainFailedFor, &out.RetainFailedFor
+		*out = new(metav1.Duration)
+		**out = **in
 	}
 }
 

@@ -16,7 +16,10 @@ import (
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
 
-const testWorkerImage = "ghcr.io/dusyachkin/cnpg-mint-worker:test"
+const (
+	testWorkerImage   = "ghcr.io/dusyachkin/cnpg-mint-worker:test"
+	testPostgresImage = "ghcr.io/cloudnative-pg/postgresql:17.2"
+)
 
 func newMinimalCluster(namespace, name, runName string) *cnpgv1.Cluster {
 	return &cnpgv1.Cluster{
@@ -48,7 +51,7 @@ func newMinimalJob(namespace, name, runName string) *batchv1.Job {
 					RestartPolicy: corev1.RestartPolicyNever,
 					Containers: []corev1.Container{
 						{
-							Name:  "verify",
+							Name:  verifyContainerName,
 							Image: testWorkerImage,
 						},
 					},
@@ -102,10 +105,88 @@ var _ = Describe("Reaper", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Name}, run)).To(Succeed())
 		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
 		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
-		Expect(run.Status.Message).To(Equal("Recovery timeout exceeded"))
+		Expect(run.Status.Message).To(Equal(recoveryTimeoutMsg))
 
 		// Cluster must NOT be deleted directly by Reaper because the run is now CleaningUp, not terminal.
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: clusterName}, &cnpgv1.Cluster{})).To(Succeed())
+	})
+
+	It("enriches timed-out RecoveryRun failure message with sanitized diagnostics", func() {
+		ns := createTestNamespace("reaper-diag")
+		policy := newTestPolicy(ns, "reaper-diag-db", "0 3 * * *")
+		policy.Spec.Timeouts = v1alpha1.TimeoutsSpec{
+			Recovery: &metav1.Duration{Duration: 5 * time.Minute},
+			Total:    &metav1.Duration{Duration: 30 * time.Minute},
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		t0 := time.Date(2026, 6, 1, 7, 30, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "reaper-diag-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: t0}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: t0}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		cluster := newMinimalCluster(ns, clusterName, run.Name)
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		cluster.Status.Phase = testClusterPhaseSettingUp
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterName + "-1",
+				Namespace: ns,
+				Labels: map[string]string{
+					cnpgClusterLabel: clusterName,
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name:  postgresContainer,
+						Image: testPostgresImage,
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		pod.Status.Conditions = []corev1.PodCondition{
+			{
+				Type:    corev1.PodScheduled,
+				Status:  corev1.ConditionFalse,
+				Reason:  testReasonUnschedulable,
+				Message: "secret-node-topology-leak",
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+		reaper := &Reaper{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Namespace: ns,
+			Clock:     func() time.Time { return t0.Add(10 * time.Minute) },
+		}
+
+		Expect(reaper.ReapOnce(ctx)).To(Succeed())
+
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Name}, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.Message).To(ContainSubstring(recoveryTimeoutMsg))
+		Expect(run.Status.Message).To(ContainSubstring(testClusterPhaseSettingUp))
+		Expect(run.Status.Message).To(ContainSubstring(testReasonUnschedulable))
+		Expect(run.Status.Message).NotTo(ContainSubstring("secret-node-topology-leak"))
 	})
 
 	It("deletes orphaned Clusters and Jobs (missing or terminal RecoveryRun) and leaves active RecoveryRun resources untouched", func() {
@@ -179,5 +260,87 @@ var _ = Describe("Reaper", func() {
 		// Active RecoveryRun's Cluster and Job must remain untouched.
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: activeCluster.Name}, &cnpgv1.Cluster{})).To(Succeed())
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: activeJob.Name}, &batchv1.Job{})).To(Succeed())
+	})
+
+	It("preserves failed Cluster and Job before retainUntil and deletes them after retainUntil expires", func() {
+		ns := createTestNamespace("reaper-retain")
+		policy := newTestPolicy(ns, "reaper-retain-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		t0 := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
+		retainUntil := t0.Add(time.Hour)
+
+		// 1. Retained terminal Failed run (no DeletionTimestamp).
+		retainedRun := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "retained-failed-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, retainedRun)).To(Succeed())
+		retainedRun.Status.Phase = v1alpha1.RecoveryRunPhaseFailed
+		retainedRun.Status.RetainUntil = &metav1.Time{Time: retainUntil}
+		Expect(k8sClient.Status().Update(ctx, retainedRun)).To(Succeed())
+
+		retainedCluster := newMinimalCluster(ns, "mint-retained", retainedRun.Name)
+		retainedJob := newMinimalJob(ns, "mint-retained-verify", retainedRun.Name)
+		Expect(k8sClient.Create(ctx, retainedCluster)).To(Succeed())
+		Expect(k8sClient.Create(ctx, retainedJob)).To(Succeed())
+
+		// 2. Terminal Failed run with RetainUntil in the future, but manually deleted (DeletionTimestamp set).
+		deletingRun := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "deleting-retained-run",
+				Namespace:  ns,
+				Finalizers: []string{"test.cnpg-mint.io/hold"},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, deletingRun)).To(Succeed())
+		deletingRun.Status.Phase = v1alpha1.RecoveryRunPhaseFailed
+		deletingRun.Status.RetainUntil = &metav1.Time{Time: retainUntil}
+		Expect(k8sClient.Status().Update(ctx, deletingRun)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, deletingRun)).To(Succeed())
+		DeferCleanup(func() {
+			var latest v1alpha1.RecoveryRun
+			if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: deletingRun.Name}, &latest); err == nil {
+				latest.Finalizers = nil
+				_ = k8sClient.Update(ctx, &latest)
+			}
+		})
+
+		deletingCluster := newMinimalCluster(ns, "mint-deleting-retained", deletingRun.Name)
+		deletingJob := newMinimalJob(ns, "mint-deleting-retained-verify", deletingRun.Name)
+		Expect(k8sClient.Create(ctx, deletingCluster)).To(Succeed())
+		Expect(k8sClient.Create(ctx, deletingJob)).To(Succeed())
+
+		now := t0.Add(30 * time.Minute)
+		reaper := &Reaper{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Namespace: ns,
+			Clock:     func() time.Time { return now },
+		}
+
+		By("preserving retained Cluster and Job at t0+30m while cleaning up manually deleted run immediately")
+		Expect(reaper.ReapOnce(ctx)).To(Succeed())
+
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: retainedCluster.Name}, &cnpgv1.Cluster{})).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: retainedJob.Name}, &batchv1.Job{})).To(Succeed())
+
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: deletingCluster.Name}, &cnpgv1.Cluster{}))).To(BeTrue())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: deletingJob.Name}, &batchv1.Job{}))).To(BeTrue())
+
+		By("deleting retained Cluster and Job once clock passes retainUntil at t0+61m")
+		now = t0.Add(61 * time.Minute)
+		Expect(reaper.ReapOnce(ctx)).To(Succeed())
+
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: retainedCluster.Name}, &cnpgv1.Cluster{}))).To(BeTrue())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: retainedJob.Name}, &batchv1.Job{}))).To(BeTrue())
 	})
 })

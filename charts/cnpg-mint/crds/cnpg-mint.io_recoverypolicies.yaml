@@ -233,6 +233,14 @@ spec:
                           More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                         type: object
                     type: object
+                  retainFailedFor:
+                    description: |-
+                      retainFailedFor optionally retains the ephemeral quarantine Cluster and verification Job
+                      for post-mortem debugging after a failed RecoveryRun completes.
+                    type: string
+                    x-kubernetes-validations:
+                    - message: retainFailedFor must be a non-negative duration
+                      rule: duration(self) >= duration('0s')
                   sharedPreloadLibraries:
                     description: sharedPreloadLibraries passes Cluster.spec.postgresql.shared_preload_libraries.
                     items:
