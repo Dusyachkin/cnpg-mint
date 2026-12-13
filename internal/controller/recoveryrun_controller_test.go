@@ -36,6 +36,21 @@ import (
 	"github.com/Dusyachkin/cnpg-mint/internal/worker"
 )
 
+type stalePodListClient struct {
+	client.Client
+}
+
+func (c *stalePodListClient) List(
+	callCtx context.Context,
+	list client.ObjectList,
+	opts ...client.ListOption,
+) error {
+	if _, isPodList := list.(*corev1.PodList); isPodList {
+		return nil
+	}
+	return c.Client.List(callCtx, list, opts...)
+}
+
 type staleCleanupClient struct {
 	client.Client
 	staleCluster   *cnpgv1.Cluster
@@ -241,7 +256,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 				Name:      jobName + "-pod",
 				Namespace: ns,
 				Labels: map[string]string{
-					"job-name":      jobName,
+					jobNameLabel:    jobName,
 					naming.LabelRun: run.Name,
 					cnpg.LabelRole:  verifyContainerName,
 				},
@@ -1273,7 +1288,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 				Name:      jobName + "-pod",
 				Namespace: ns,
 				Labels: map[string]string{
-					"job-name":      jobName,
+					jobNameLabel:    jobName,
 					naming.LabelRun: run.Name,
 					cnpg.LabelRole:  verifyContainerName,
 				},
@@ -1501,6 +1516,136 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(reqs).To(ConsistOf(reconcile.Request{
 			NamespacedName: types.NamespacedName{Namespace: ns1, Name: queuedInNS1.Name},
 		}))
+	})
+
+	It("reads verify worker termination result via uncached APIReader when cached Pod list lags", func() {
+		ns := createTestNamespace("run-verify-cache-lag")
+		jobName := "mint-lag-verify-job"
+		runName := "lag-verify-run"
+
+		expectedRes := worker.Result{
+			Passed:           false,
+			AmcheckPassed:    true,
+			AssertionsPassed: false,
+			Message:          `assertion "row_count" failed: assertion evaluated to false`,
+		}
+		termJSON, err := json.Marshal(expectedRes)
+		Expect(err).NotTo(HaveOccurred())
+
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      jobName + "-abcde",
+				Namespace: ns,
+				Labels: map[string]string{
+					jobNameLabel:    jobName,
+					naming.LabelRun: runName,
+					cnpg.LabelRole:  "verify",
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{
+					{Name: verifyContainerName, Image: testWorkerImage},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		pod.Status.Phase = corev1.PodFailed
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: verifyContainerName,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 1,
+						Message:  string(termJSON),
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+		reconciler := &RecoveryRunReconciler{
+			Client:    &stalePodListClient{Client: k8sClient},
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+		}
+
+		got := reconciler.readVerifyWorkerResult(ctx, ns, jobName, runName, false)
+		Expect(got).To(Equal(expectedRes))
+	})
+
+	It("handles 409 Conflict quietly in Pending, Queued, and Restoring phases and patches finalizer", func() {
+		ns := createTestNamespace("run-conflict-active-phases")
+		policy := newTestPolicy(ns, "active-conflict-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		now := time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "active-conflict-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		conflictClient := &conflictInjectingClient{Client: k8sClient}
+		reconciler := &RecoveryRunReconciler{
+			Client:        conflictClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			WorkerImage:   testWorkerImage,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		By("Pending: 409 on finalizer Patch requeues quietly")
+		conflictClient.patchConflicts = 1
+		res, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(conflictClient.patchConflicts).To(Equal(0))
+
+		By("Pending: 409 on Status().Update requeues quietly after adding finalizer")
+		conflictClient.statusUpdateConflicts = 1
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(conflictClient.statusUpdateConflicts).To(Equal(0))
+
+		By("Pending -> Queued succeeds")
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseQueued))
+
+		By("Queued: 409 on Status().Update requeues quietly")
+		conflictClient.statusUpdateConflicts = 1
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(conflictClient.statusUpdateConflicts).To(Equal(0))
+
+		By("Queued -> Restoring succeeds")
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+
+		By("Restoring: mark Cluster healthy and inject 409 on Status().Update")
+		var cluster cnpgv1.Cluster
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Status.ClusterName}, &cluster)).To(Succeed())
+		cluster.Status.Phase = cnpgv1.PhaseHealthy
+		Expect(k8sClient.Status().Update(ctx, &cluster)).To(Succeed())
+
+		conflictClient.statusUpdateConflicts = 1
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(time.Second))
+		Expect(conflictClient.statusUpdateConflicts).To(Equal(0))
 	})
 
 	It("avoids duplicate Cluster and verify Job deletes and logs when informer cache lags behind APIReader", func() {

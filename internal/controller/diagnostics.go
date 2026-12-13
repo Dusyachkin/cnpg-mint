@@ -53,7 +53,7 @@ func collectFailureDiagnostics(
 	if jobName != "" {
 		var jobPods corev1.PodList
 		if err := reader.List(ctx, &jobPods, client.InNamespace(namespace), client.MatchingLabels{
-			"job-name": jobName,
+			jobNameLabel: jobName,
 		}); err == nil {
 			appendUniquePods(jobPods.Items)
 		}

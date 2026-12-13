@@ -49,6 +49,7 @@ const (
 	fullRecoveryJobRole     = "full-recovery"
 	cnpgClusterLabel        = "cnpg.io/cluster"
 	cnpgJobRoleLabel        = "cnpg.io/jobRole"
+	jobNameLabel            = "job-name"
 	recoveryTimeoutMsg      = "Recovery timeout exceeded"
 	verifyTimeoutMsg        = "Verification timeout exceeded"
 	totalTimeoutMsg         = "Total timeout exceeded"
@@ -145,6 +146,9 @@ func (r *RecoveryRunReconciler) reconcilePending(
 			run.Status.PhaseStartedAt = &metav1.Time{Time: now}
 			run.Status.Message = fmt.Sprintf("RecoveryPolicy %q not found", run.Spec.PolicyRef.Name)
 			if err := r.Status().Update(ctx, run); err != nil {
+				if apierrors.IsConflict(err) {
+					return ctrl.Result{RequeueAfter: time.Second}, nil
+				}
 				return ctrl.Result{}, err
 			}
 			metrics.RecordRunResult(run.Spec.PolicyRef.Name, run.Namespace, string(v1alpha1.RecoveryRunPhaseFailed), "failed")
@@ -154,8 +158,12 @@ func (r *RecoveryRunReconciler) reconcilePending(
 	}
 
 	if !controllerutil.ContainsFinalizer(run, naming.FinalizerName) {
+		base := run.DeepCopy()
 		controllerutil.AddFinalizer(run, naming.FinalizerName)
-		if err := r.Update(ctx, run); err != nil {
+		if err := r.Patch(ctx, run, client.MergeFrom(base)); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{RequeueAfter: time.Second}, nil
+			}
 			return ctrl.Result{}, err
 		}
 	}
@@ -169,6 +177,9 @@ func (r *RecoveryRunReconciler) reconcilePending(
 	run.Status.Message = "Queued waiting for execution slot"
 
 	if err := r.Status().Update(ctx, run); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -240,6 +251,9 @@ func (r *RecoveryRunReconciler) reconcileQueued(
 	run.Status.Message = fmt.Sprintf("Restoring quarantine Cluster %s", clusterName)
 
 	if err := r.Status().Update(ctx, run); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -385,6 +399,9 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 	run.Status.Message = fmt.Sprintf("Running verification Job %s", jobName)
 
 	if err := r.Status().Update(ctx, run); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -823,8 +840,8 @@ func (r *RecoveryRunReconciler) readVerifyWorkerResult(
 	jobComplete bool,
 ) worker.Result {
 	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"job-name": jobName}); err == nil && len(pods.Items) == 0 {
-		_ = r.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{
+	if err := r.reader().List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{jobNameLabel: jobName}); err == nil && len(pods.Items) == 0 {
+		_ = r.reader().List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{
 			naming.LabelRun: runName,
 			cnpg.LabelRole:  "verify",
 		})

@@ -190,7 +190,10 @@ func (r *Reaper) deleteOrphanedClusters(
 		if !orphan {
 			continue
 		}
-		if err := r.Client.Delete(ctx, cluster); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Client.Delete(ctx, cluster); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
 			return err
 		}
 		log.Info("Deleted orphaned Cluster", "cluster", cluster.Name, "run", runName)
@@ -223,7 +226,10 @@ func (r *Reaper) deleteOrphanedJobs(
 		if !orphan {
 			continue
 		}
-		if err := r.Client.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Client.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
 			return err
 		}
 		log.Info("Deleted orphaned Job", "job", job.Name, "run", runName)

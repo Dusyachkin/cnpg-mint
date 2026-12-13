@@ -86,8 +86,12 @@ func (r *RecoveryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	// Sync and persist Status.LastDrill BEFORE pruning so the latest result is never lost even if historyLimit is 0.
 	syncLastDrill(&policy, policyRuns)
-	if err := r.updateStatusIfChanged(ctx, &policy, originalStatus); err != nil {
+	conflicted, err := r.updateStatusIfChanged(ctx, &policy, originalStatus)
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if conflicted {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	originalStatus = policy.Status.DeepCopy()
 
@@ -107,10 +111,7 @@ func (r *RecoveryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			Reason:             "InvalidSchedule",
 			Message:            fmt.Sprintf("Invalid cron schedule: %v", err),
 		})
-		if updateErr := r.updateStatusIfChanged(ctx, &policy, originalStatus); updateErr != nil {
-			return ctrl.Result{}, updateErr
-		}
-		return ctrl.Result{}, nil
+		return r.finishStatusUpdate(ctx, &policy, originalStatus, ctrl.Result{})
 	}
 
 	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
@@ -122,10 +123,7 @@ func (r *RecoveryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	})
 
 	if policy.Spec.Suspend {
-		if err := r.updateStatusIfChanged(ctx, &policy, originalStatus); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
+		return r.finishStatusUpdate(ctx, &policy, originalStatus, ctrl.Result{})
 	}
 
 	nextScheduled, err := r.scheduleNextRun(ctx, &policy, sched, now, hasActiveRun)
@@ -133,15 +131,11 @@ func (r *RecoveryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 
-	if err := r.updateStatusIfChanged(ctx, &policy, originalStatus); err != nil {
-		return ctrl.Result{}, err
+	result := ctrl.Result{}
+	if !nextScheduled.IsZero() {
+		result.RequeueAfter = max(nextScheduled.Sub(now), time.Second)
 	}
-
-	if nextScheduled.IsZero() {
-		return ctrl.Result{}, nil
-	}
-	requeueAfter := max(nextScheduled.Sub(now), time.Second)
-	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	return r.finishStatusUpdate(ctx, &policy, originalStatus, result)
 }
 
 func (r *RecoveryPolicyReconciler) scheduleNextRun(
@@ -237,15 +231,37 @@ func (r *RecoveryPolicyReconciler) now() time.Time {
 	return time.Now()
 }
 
+func (r *RecoveryPolicyReconciler) finishStatusUpdate(
+	ctx context.Context,
+	policy *v1alpha1.RecoveryPolicy,
+	original *v1alpha1.RecoveryPolicyStatus,
+	nextResult ctrl.Result,
+) (ctrl.Result, error) {
+	conflicted, err := r.updateStatusIfChanged(ctx, policy, original)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if conflicted {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	return nextResult, nil
+}
+
 func (r *RecoveryPolicyReconciler) updateStatusIfChanged(
 	ctx context.Context,
 	policy *v1alpha1.RecoveryPolicy,
 	original *v1alpha1.RecoveryPolicyStatus,
-) error {
+) (bool, error) {
 	if equality.Semantic.DeepEqual(*original, policy.Status) {
-		return nil
+		return false, nil
 	}
-	return r.Status().Update(ctx, policy)
+	if err := r.Status().Update(ctx, policy); err != nil {
+		if apierrors.IsConflict(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, nil
 }
 
 func syncLastDrill(policy *v1alpha1.RecoveryPolicy, runs []v1alpha1.RecoveryRun) {

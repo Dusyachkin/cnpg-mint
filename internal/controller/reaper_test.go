@@ -4,6 +4,7 @@ import (
 	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
+	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
@@ -11,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
@@ -342,5 +344,33 @@ var _ = Describe("Reaper", func() {
 
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: retainedCluster.Name}, &cnpgv1.Cluster{}))).To(BeTrue())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: retainedJob.Name}, &batchv1.Job{}))).To(BeTrue())
+	})
+
+	It("does not log orphan deletion when Delete returns NotFound", func() {
+		ns := createTestNamespace("reaper-notfound-log")
+		orphanCluster := newMinimalCluster(ns, "mint-notfound-orphan", "missing-run")
+		orphanJob := newMinimalJob(ns, "mint-notfound-orphan-verify", "missing-run")
+		Expect(k8sClient.Create(ctx, orphanCluster)).To(Succeed())
+		Expect(k8sClient.Create(ctx, orphanJob)).To(Succeed())
+
+		notFoundClient := &staleCleanupClient{
+			Client:         k8sClient,
+			deleteNotFound: true,
+		}
+		reaper := &Reaper{
+			Client:    notFoundClient,
+			APIReader: k8sClient,
+			Namespace: ns,
+			Clock:     func() time.Time { return time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC) },
+		}
+
+		var logs []string
+		logger := funcr.New(func(_, args string) {
+			logs = append(logs, args)
+		}, funcr.Options{})
+		logCtx := logf.IntoContext(ctx, logger)
+
+		Expect(reaper.ReapOnce(logCtx)).To(Succeed())
+		Expect(logs).To(BeEmpty())
 	})
 })
