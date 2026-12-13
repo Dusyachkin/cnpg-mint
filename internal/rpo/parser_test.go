@@ -139,3 +139,42 @@ func TestParseRecoveryTimestampNilReader(t *testing.T) {
 		t.Fatalf("ParseRecoveryTimestamp(nil) = (%v, %v, %v), want (zero, false, nil)", ts, found, err)
 	}
 }
+
+func TestParseRecoveryTimestampNoisyRecoveryLog(t *testing.T) {
+	var b strings.Builder
+	for i := range 2000 {
+		fmt.Fprintf(&b, `{"level":"info","ts":"2026-12-10T23:50:00Z","logger":"wal-restore","msg":"restored WAL file","file":"00000001000000010000%04d"}`+"\n", i)
+	}
+	b.WriteString(`{"level":"info","ts":"2026-12-10T23:59:11Z","logger":"postgres","msg":"record","record":{"message":"last completed transaction was at log time 2026-12-10 23:59:10.123456+00"}}` + "\n")
+	b.WriteString(`{"level":"info","ts":"2026-12-10T23:59:12Z","logger":"postgres","msg":"record","record":{"message":"database system is ready to accept connections"}}` + "\n")
+
+	ts, found, err := ParseRecoveryTimestamp(strings.NewReader(b.String()))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !found {
+		t.Fatal("expected timestamp to be found in noisy recovery log")
+	}
+	want := time.Date(2026, 12, 10, 23, 59, 10, 123456000, time.UTC)
+	if !ts.Equal(want) {
+		t.Errorf("ts = %v, want %v", ts, want)
+	}
+}
+
+func BenchmarkParseRecoveryTimestampNoisyLog(b *testing.B) {
+	var sb strings.Builder
+	for i := range 5000 {
+		fmt.Fprintf(&sb, `{"level":"info","ts":"2026-12-10T23:50:00Z","logger":"wal-restore","msg":"restored WAL file","file":"00000001000000010000%04d"}`+"\n", i)
+	}
+	sb.WriteString(`{"level":"info","ts":"2026-12-10T23:59:11Z","logger":"postgres","msg":"record","record":{"message":"last completed transaction was at log time 2026-12-10 23:59:10.123456+00"}}` + "\n")
+	payload := sb.String()
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, found, err := ParseRecoveryTimestamp(strings.NewReader(payload))
+		if err != nil || !found {
+			b.Fatalf("unexpected result: found=%v err=%v", found, err)
+		}
+	}
+}
