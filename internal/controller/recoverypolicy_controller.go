@@ -124,31 +124,9 @@ func (r *RecoveryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		Message:            "Cron schedule is valid",
 	})
 
-	if policy.Spec.Suspend {
-		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
-			Type:               conditionPolicySuspended,
-			Status:             metav1.ConditionTrue,
-			ObservedGeneration: policy.Generation,
-			Reason:             "PolicySuspended",
-			Message:            "Policy scheduling is suspended",
-		})
-		if policy.Status.LastScheduledTime == nil || policy.Status.LastScheduledTime.IsZero() || policy.Status.LastScheduledTime.UTC().Before(now) {
-			policy.Status.LastScheduledTime = &metav1.Time{Time: now}
-		}
+	if syncSuspendCondition(&policy, now) {
 		return r.finishStatusUpdate(ctx, &policy, originalStatus, ctrl.Result{})
 	}
-
-	prev := meta.FindStatusCondition(policy.Status.Conditions, conditionPolicySuspended)
-	if prev != nil && prev.Status == metav1.ConditionTrue {
-		policy.Status.LastScheduledTime = &metav1.Time{Time: now}
-	}
-	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
-		Type:               conditionPolicySuspended,
-		Status:             metav1.ConditionFalse,
-		ObservedGeneration: policy.Generation,
-		Reason:             "PolicyActive",
-		Message:            "Policy scheduling is active",
-	})
 
 	nextScheduled, err := r.scheduleNextRun(ctx, &policy, sched, now, hasActiveRun)
 	if err != nil {
@@ -160,6 +138,39 @@ func (r *RecoveryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		result.RequeueAfter = max(nextScheduled.Sub(now), time.Second)
 	}
 	return r.finishStatusUpdate(ctx, &policy, originalStatus, result)
+}
+
+func syncSuspendCondition(policy *v1alpha1.RecoveryPolicy, now time.Time) bool {
+	prevSuspended := meta.FindStatusCondition(policy.Status.Conditions, conditionPolicySuspended)
+	if policy.Spec.Suspend {
+		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+			Type:               conditionPolicySuspended,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: policy.Generation,
+			Reason:             "PolicySuspended",
+			Message:            "Policy scheduling is suspended",
+		})
+		if prevSuspended == nil || prevSuspended.Status != metav1.ConditionTrue ||
+			policy.Status.LastScheduledTime == nil || policy.Status.LastScheduledTime.IsZero() {
+			nowSec := now.Truncate(time.Second)
+			if policy.Status.LastScheduledTime == nil || policy.Status.LastScheduledTime.IsZero() || policy.Status.LastScheduledTime.UTC().Before(nowSec) {
+				policy.Status.LastScheduledTime = &metav1.Time{Time: nowSec}
+			}
+		}
+		return true
+	}
+
+	if prevSuspended != nil && prevSuspended.Status == metav1.ConditionTrue {
+		policy.Status.LastScheduledTime = &metav1.Time{Time: now.Truncate(time.Second)}
+	}
+	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+		Type:               conditionPolicySuspended,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: policy.Generation,
+		Reason:             "PolicyActive",
+		Message:            "Policy scheduling is active",
+	})
+	return false
 }
 
 func (r *RecoveryPolicyReconciler) scheduleNextRun(

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -17,6 +18,32 @@ import (
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
+
+type countingStatusClient struct {
+	client.Client
+	statusUpdates int
+}
+
+func (c *countingStatusClient) Status() client.SubResourceWriter {
+	return &countingStatusWriter{
+		SubResourceWriter: c.Client.Status(),
+		parent:            c,
+	}
+}
+
+type countingStatusWriter struct {
+	client.SubResourceWriter
+	parent *countingStatusClient
+}
+
+func (w *countingStatusWriter) Update(
+	callCtx context.Context,
+	obj client.Object,
+	opts ...client.SubResourceUpdateOption,
+) error {
+	w.parent.statusUpdates++
+	return w.SubResourceWriter.Update(callCtx, obj, opts...)
+}
 
 func createTestNamespace(prefix string) string {
 	ns := &corev1.Namespace{
@@ -512,9 +539,11 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: policy.Name}, policy)).To(Succeed())
 
 		baseDay := policy.CreationTimestamp.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
-		now := baseDay.Add(10*time.Hour + 15*time.Minute) // 10:15 UTC
+		suspendedSlot := baseDay.Add(10*time.Hour + 15*time.Minute) // 10:15:00 UTC
+		now := suspendedSlot.Add(250 * time.Millisecond)
+		countingClient := &countingStatusClient{Client: k8sClient}
 		reconciler := &RecoveryPolicyReconciler{
-			Client: k8sClient,
+			Client: countingClient,
 			Scheme: k8sClient.Scheme(),
 			Clock:  func() time.Time { return now },
 		}
@@ -523,6 +552,8 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		res, err := reconciler.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res).To(Equal(reconcile.Result{}))
+		initialStatusUpdates := countingClient.statusUpdates
+		Expect(initialStatusUpdates).To(BeNumerically(">", 0))
 
 		var suspendedPolicy v1alpha1.RecoveryPolicy
 		Expect(k8sClient.Get(ctx, req.NamespacedName, &suspendedPolicy)).To(Succeed())
@@ -531,7 +562,25 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		Expect(suspCond.Status).To(Equal(metav1.ConditionTrue))
 		Expect(suspCond.Reason).To(Equal("PolicySuspended"))
 		Expect(suspendedPolicy.Status.LastScheduledTime).NotTo(BeNil())
-		Expect(suspendedPolicy.Status.LastScheduledTime.UTC()).To(Equal(now))
+		Expect(suspendedPolicy.Status.LastScheduledTime.UTC()).To(Equal(suspendedSlot))
+		initialRV := suspendedPolicy.ResourceVersion
+
+		By("reconciling an already-suspended policy with sub-second and multi-second clock progression without status writes")
+		now = suspendedSlot.Add(500 * time.Millisecond)
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+
+		now = suspendedSlot.Add(5 * time.Second)
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+
+		Expect(countingClient.statusUpdates).To(Equal(initialStatusUpdates))
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &suspendedPolicy)).To(Succeed())
+		Expect(suspendedPolicy.ResourceVersion).To(Equal(initialRV))
+		Expect(suspendedPolicy.Status.LastScheduledTime).NotTo(BeNil())
+		Expect(suspendedPolicy.Status.LastScheduledTime.UTC()).To(Equal(suspendedSlot))
 
 		// Advance clock to 11:10 (10 minutes after the 11:00 slot) and un-suspend.
 		now = baseDay.Add(11*time.Hour + 10*time.Minute)
