@@ -13,35 +13,17 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+	"github.com/Dusyachkin/cnpg-mint/internal/naming"
+	"github.com/Dusyachkin/cnpg-mint/internal/worker"
 )
 
 const (
-	// VerifyConfigEnv is the environment variable carrying the JSON-encoded VerifyJobConfig.
-	VerifyConfigEnv = "MINT_VERIFY_CONFIG"
-	// TerminationLogPath is the container path where the verify worker writes its structured result.
-	TerminationLogPath = "/dev/termination-log"
-
-	defaultStatementTimeout = "30s"
-	verifyWorkerUID         = int64(65532)
-	verifyRoleLabelValue    = "verify"
-	verifyContainerName     = "verify"
-	tmpVolumeName           = "tmp"
-	pgCAVolumeName          = "pg-ca"
+	verifyWorkerUID      = int64(65532)
+	verifyRoleLabelValue = "verify"
+	verifyContainerName  = "verify"
+	tmpVolumeName        = "tmp"
+	pgCAVolumeName       = "pg-ca"
 )
-
-// VerifyJobConfig is the JSON contract passed to cmd/worker via MINT_VERIFY_CONFIG.
-type VerifyJobConfig struct {
-	Amcheck          AmcheckConfig           `json:"amcheck"`
-	Assertions       []v1alpha1.SQLAssertion `json:"assertions,omitempty"`
-	StatementTimeout string                  `json:"statementTimeout"`
-}
-
-// AmcheckConfig configures pg_amcheck execution in the verify worker.
-type AmcheckConfig struct {
-	Mode             v1alpha1.AmcheckMode `json:"mode"`
-	Jobs             int32                `json:"jobs"`
-	ExcludeDatabases []string             `json:"excludeDatabases,omitempty"`
-}
 
 // BuildVerifyJob constructs a PSS-restricted batch/v1 Job that runs DR verification
 // checks (pg_amcheck and read-only SQL assertions) against the quarantine Cluster.
@@ -66,14 +48,14 @@ func BuildVerifyJob(
 		return nil, fmt.Errorf("workerImage must not be empty")
 	}
 
-	cfg := VerifyJobConfig{
-		Amcheck: AmcheckConfig{
+	cfg := worker.Config{
+		Amcheck: worker.AmcheckConfig{
 			Mode:             policy.Spec.Verify.GetAmcheckMode(),
 			Jobs:             policy.Spec.Verify.GetAmcheckJobs(),
 			ExcludeDatabases: slices.Clone(policy.Spec.Verify.Amcheck.ExcludeDatabases),
 		},
 		Assertions:       slices.Clone(policy.Spec.Verify.Assertions),
-		StatementTimeout: defaultStatementTimeout,
+		StatementTimeout: worker.DefaultStatementTimeout.String(),
 	}
 
 	cfgJSON, err := json.Marshal(cfg)
@@ -85,14 +67,14 @@ func BuildVerifyJob(
 	caSecretName := clusterName + cnpgv1.DefaultServerCaSecretSuffix
 
 	jobLabels := map[string]string{
-		LabelPolicy: policy.Name,
-		LabelRun:    run.Name,
-		LabelRole:   verifyRoleLabelValue,
+		naming.LabelPolicy: policy.Name,
+		naming.LabelRun:    run.Name,
+		naming.LabelRole:   verifyRoleLabelValue,
 	}
 	podLabels := map[string]string{
-		LabelPolicy: policy.Name,
-		LabelRun:    run.Name,
-		LabelRole:   verifyRoleLabelValue,
+		naming.LabelPolicy: policy.Name,
+		naming.LabelRun:    run.Name,
+		naming.LabelRole:   verifyRoleLabelValue,
 	}
 
 	nodeSelector := resolveVerifyNodeSelector(policy.Spec.Verify.NodeSelector, policy.Spec.Recovery.NodeSelector)
@@ -106,7 +88,8 @@ func BuildVerifyJob(
 			Labels:    jobLabels,
 		},
 		Spec: batchv1.JobSpec{
-			BackoffLimit: new(int32(0)),
+			BackoffLimit:          new(int32(0)),
+			ActiveDeadlineSeconds: new(max(int64(1), int64(policy.Spec.Timeouts.GetVerifyTimeout().Seconds()))),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: podLabels,
@@ -181,7 +164,7 @@ func BuildVerifyJob(
 									Value: "/certs/ca.crt",
 								},
 								{
-									Name:  VerifyConfigEnv,
+									Name:  worker.EnvVerifyConfig,
 									Value: string(cfgJSON),
 								},
 							},
@@ -196,7 +179,7 @@ func BuildVerifyJob(
 									ReadOnly:  true,
 								},
 							},
-							TerminationMessagePath:   TerminationLogPath,
+							TerminationMessagePath:   worker.DefaultTerminationLogPath,
 							TerminationMessagePolicy: corev1.TerminationMessageReadFile,
 						},
 					},

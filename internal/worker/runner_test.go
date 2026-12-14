@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,14 +18,6 @@ import (
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 )
-
-type fakeExecutor struct {
-	fn func(ctx context.Context, assertion v1alpha1.SQLAssertion, timeout time.Duration) error
-}
-
-func (f *fakeExecutor) ExecuteAssertion(ctx context.Context, assertion v1alpha1.SQLAssertion, timeout time.Duration) error {
-	return f.fn(ctx, assertion, timeout)
-}
 
 type fakeRows struct {
 	pgx.Rows
@@ -170,17 +164,15 @@ func TestRunner_AssertionPgErrorSanitization(t *testing.T) {
 				},
 			},
 		},
-		Executor: &fakeExecutor{
-			fn: func(ctx context.Context, assertion v1alpha1.SQLAssertion, timeout time.Duration) error {
-				if timeout != 15*time.Second {
-					t.Fatalf("expected timeout 15s, got %v", timeout)
-				}
-				return &pgconn.PgError{
-					Code:    "42P01",
-					Message: `relation "secret_pii_table" does not exist`,
-					Detail:  "Key (email)=(alice@example.com) already exists",
-				}
-			},
+		Executor: func(ctx context.Context, assertion v1alpha1.SQLAssertion, timeout time.Duration) error {
+			if timeout != 15*time.Second {
+				t.Fatalf("expected timeout 15s, got %v", timeout)
+			}
+			return &pgconn.PgError{
+				Code:    "42P01",
+				Message: `relation "secret_pii_table" does not exist`,
+				Detail:  "Key (email)=(alice@example.com) already exists",
+			}
 		},
 	}
 
@@ -332,5 +324,152 @@ func TestWriteTerminationResult_SizeBound(t *testing.T) {
 	}
 	if !strings.HasSuffix(decoded.Message, "...") {
 		t.Fatalf("expected truncated message to end with '...', got %q", decoded.Message[len(decoded.Message)-10:])
+	}
+}
+
+func TestRunner_ExecutesAssertionsBeforeAmcheck(t *testing.T) {
+	var order []string
+	r := &Runner{
+		Config: Config{
+			Amcheck: AmcheckConfig{Mode: v1alpha1.AmcheckModeBtree, Jobs: 2},
+			Assertions: []v1alpha1.SQLAssertion{
+				{
+					Name:     "users_not_empty",
+					Database: "app",
+					Query:    "SELECT count(*) > 0 FROM users",
+				},
+			},
+		},
+		Executor: func(ctx context.Context, assertion v1alpha1.SQLAssertion, timeout time.Duration) error {
+			order = append(order, "assertion")
+			return errors.New("assertion failed")
+		},
+		Exec: func(ctx context.Context, name string, args ...string) ([]byte, int, error) {
+			order = append(order, "amcheck")
+			return []byte("corruption detected"), 2, errors.New("exit status 2")
+		},
+	}
+
+	res := r.Run(context.Background())
+	if !reflect.DeepEqual(order, []string{"assertion", "amcheck"}) {
+		t.Fatalf("execution order = %v, want [assertion amcheck]", order)
+	}
+	if res.Passed {
+		t.Fatalf("expected Passed=false, got %+v", res)
+	}
+	if res.AssertionsPassed {
+		t.Fatalf("expected AssertionsPassed=false, got %+v", res)
+	}
+	if res.AmcheckPassed {
+		t.Fatalf("expected AmcheckPassed=false, got %+v", res)
+	}
+}
+
+func TestDefaultWaitReady_InvalidConfigFailsClosed(t *testing.T) {
+	t.Setenv("PGHOST", "127.0.0.1")
+	t.Setenv("PGSSLMODE", "invalid-ssl-mode")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	err := DefaultWaitReady(ctx)
+	if err == nil {
+		t.Fatal("expected error for invalid PGSSLMODE, got nil")
+	}
+	if !strings.Contains(err.Error(), "invalid postgres configuration") {
+		t.Fatalf("expected invalid postgres configuration error, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("expected immediate failure, took %v", elapsed)
+	}
+}
+
+func TestWaitReady_BlackholeTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	var mu sync.Mutex
+	var conns []net.Conn
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split host port: %v", err)
+	}
+	t.Setenv("PGHOST", host)
+	t.Setenv("PGPORT", port)
+	t.Setenv("PGUSER", "postgres")
+	t.Setenv("PGSSLMODE", "disable")
+	t.Setenv("PGSSLROOTCERT", "")
+	t.Setenv("PGSSLCERT", "")
+	t.Setenv("PGSSLKEY", "")
+
+	start := time.Now()
+	err = waitReady(
+		context.Background(),
+		250*time.Millisecond,
+		100*time.Millisecond,
+		100*time.Millisecond,
+		30*time.Millisecond,
+	)
+	if err == nil {
+		t.Fatal("expected timeout error against blackhole listener, got nil")
+	}
+	if !strings.Contains(err.Error(), "postgres not ready at") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("waitReady hung too long: %v", elapsed)
+	}
+}
+
+func TestRunner_WaitReadyPgErrorSanitization(t *testing.T) {
+	r := &Runner{
+		Config: Config{
+			Amcheck: AmcheckConfig{Mode: v1alpha1.AmcheckModeNone},
+		},
+		WaitReady: func(ctx context.Context) error {
+			return &pgconn.PgError{
+				Code:    "28P01",
+				Message: "password authentication failed for user secret_alice",
+				Detail:  "secret_token=xyz",
+			}
+		},
+	}
+
+	res := r.Run(context.Background())
+	if res.Passed || res.AmcheckPassed || res.AssertionsPassed {
+		t.Fatalf("expected all pass flags false, got %+v", res)
+	}
+	want := "postgres readiness failed (SQLSTATE 28P01)"
+	if res.Message != want {
+		t.Fatalf("res.Message = %q, want %q", res.Message, want)
+	}
+	if strings.Contains(res.Message, "secret_alice") || strings.Contains(res.Message, "secret_token") {
+		t.Fatalf("sensitive PgError fields leaked into message: %q", res.Message)
 	}
 }

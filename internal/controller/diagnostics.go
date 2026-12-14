@@ -11,6 +11,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
 
 // collectFailureDiagnostics gathers best-effort Cluster phase and related Pods for sanitized
@@ -90,12 +92,12 @@ func formatFailureDiagnostics(baseMsg, clusterPhase string, pods []corev1.Pod) s
 	}
 
 	if len(details) == 0 {
-		return truncateUTF8(baseMsg, maxStatusMsgBytes)
+		return naming.TruncateUTF8(baseMsg, maxStatusMsgBytes)
 	}
 	if baseMsg == "" {
-		return truncateUTF8(strings.Join(details, "; "), maxStatusMsgBytes)
+		return naming.TruncateUTF8(strings.Join(details, "; "), maxStatusMsgBytes)
 	}
-	return truncateUTF8(fmt.Sprintf("%s (%s)", baseMsg, strings.Join(details, "; ")), maxStatusMsgBytes)
+	return naming.TruncateUTF8(fmt.Sprintf("%s (%s)", baseMsg, strings.Join(details, "; ")), maxStatusMsgBytes)
 }
 
 func summarizeAbnormalPod(pod *corev1.Pod) string {

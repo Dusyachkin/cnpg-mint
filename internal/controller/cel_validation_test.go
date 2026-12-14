@@ -1,0 +1,242 @@
+package controller
+
+import (
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+
+	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+)
+
+const (
+	testCELPolicyName = "policy-a"
+	testCELTargetTime = "2026-12-14T00:00:00Z"
+)
+
+func newUnstructuredStorageSizePolicy(namespace, name string, storageSize any) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": v1alpha1.GroupVersion.String(),
+			"kind":       "RecoveryPolicy",
+			"metadata": map[string]any{
+				"name":      name,
+				"namespace": namespace,
+			},
+			"spec": map[string]any{
+				"schedule": "0 3 * * *",
+				"source": map[string]any{
+					"barmanObjectStore": map[string]any{
+						"objectStoreName": "prod-ro-store",
+						"serverName":      "prod-pg",
+					},
+				},
+				"recovery": map[string]any{
+					"imageName":   testPostgresImage,
+					"storageSize": storageSize,
+				},
+			},
+		},
+	}
+}
+
+var _ = Describe("CRD CEL Validation", func() {
+	It("rejects mutating RecoveryRun.spec.policyRef after creation while allowing metadata updates", func() {
+		ns := createTestNamespace("cel-run-immutable")
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "immutable-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: testCELPolicyName},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		// Metadata updates without changing policyRef remain valid.
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Name}, run)).To(Succeed())
+		run.Labels = map[string]string{"example.com/tag": "keep"}
+		Expect(k8sClient.Update(ctx, run)).To(Succeed())
+
+		// Mutating policyRef.name must be rejected by CEL transition rule.
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Name}, run)).To(Succeed())
+		run.Spec.PolicyRef.Name = "policy-b"
+		err := k8sClient.Update(ctx, run)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("policyRef is immutable"))
+	})
+
+	It("accepts both Succeeded and deprecated DrillOnlySucceeded in RecoveryRun status", func() {
+		ns := createTestNamespace("cel-run-phases")
+
+		runSucceeded := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "run-succeeded",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: testCELPolicyName},
+			},
+		}
+		Expect(k8sClient.Create(ctx, runSucceeded)).To(Succeed())
+		runSucceeded.Status.Phase = v1alpha1.RecoveryRunPhaseSucceeded
+		runSucceeded.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseSucceeded
+		Expect(k8sClient.Status().Update(ctx, runSucceeded)).To(Succeed())
+
+		runLegacy := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "run-drill-only-succeeded",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: testCELPolicyName},
+			},
+		}
+		Expect(k8sClient.Create(ctx, runLegacy)).To(Succeed())
+		runLegacy.Status.Phase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		runLegacy.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		Expect(k8sClient.Status().Update(ctx, runLegacy)).To(Succeed())
+	})
+
+	It("enforces recoveryTarget mutual exclusion while allowing backupID with targetTime", func() {
+		ns := createTestNamespace("cel-target-mutex")
+
+		invalid := newTestPolicy(ns, "invalid-target-mutex", "0 3 * * *")
+		invalid.Spec.Source.RecoveryTarget = &v1alpha1.RecoveryTargetSpec{
+			TargetTime: testCELTargetTime,
+			TargetLSN:  "0/16B3748",
+		}
+		err := k8sClient.Create(ctx, invalid)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("at most one of targetTime, targetLSN, targetName, or targetXID may be specified"))
+
+		valid := newTestPolicy(ns, "valid-backup-target-time", "0 3 * * *")
+		valid.Spec.Source.RecoveryTarget = &v1alpha1.RecoveryTargetSpec{
+			BackupID:   "20261214T000000",
+			TargetTime: testCELTargetTime,
+		}
+		Expect(k8sClient.Create(ctx, valid)).To(Succeed())
+	})
+
+	It("requires targetTime, targetLSN, or targetXID when recoveryTarget.exclusive is true", func() {
+		ns := createTestNamespace("cel-target-exclusive")
+
+		invalidWithName := newTestPolicy(ns, "exclusive-target-name", "0 3 * * *")
+		invalidWithName.Spec.Source.RecoveryTarget = &v1alpha1.RecoveryTargetSpec{
+			TargetName: "rp1",
+			Exclusive:  new(true),
+		}
+		err := k8sClient.Create(ctx, invalidWithName)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("exclusive requires targetTime, targetLSN, or targetXID"))
+
+		invalidEmpty := newTestPolicy(ns, "exclusive-empty", "0 3 * * *")
+		invalidEmpty.Spec.Source.RecoveryTarget = &v1alpha1.RecoveryTargetSpec{
+			Exclusive: new(true),
+		}
+		err = k8sClient.Create(ctx, invalidEmpty)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("exclusive requires targetTime, targetLSN, or targetXID"))
+
+		validFalse := newTestPolicy(ns, "exclusive-false-target-name", "0 3 * * *")
+		validFalse.Spec.Source.RecoveryTarget = &v1alpha1.RecoveryTargetSpec{
+			TargetName: "rp1",
+			Exclusive:  new(false),
+		}
+		Expect(k8sClient.Create(ctx, validFalse)).To(Succeed())
+
+		validTrue := newTestPolicy(ns, "exclusive-true-target-time", "0 3 * * *")
+		validTrue.Spec.Source.RecoveryTarget = &v1alpha1.RecoveryTargetSpec{
+			TargetTime: testCELTargetTime,
+			Exclusive:  new(true),
+		}
+		Expect(k8sClient.Create(ctx, validTrue)).To(Succeed())
+	})
+
+	It("rejects zero and negative recovery.storageSize", func() {
+		ns := createTestNamespace("cel-storage-size")
+
+		zeroQty := newTestPolicy(ns, "zero-storage-qty", "0 3 * * *")
+		zeroQty.Spec.Recovery.StorageSize = resource.MustParse("0")
+		err := k8sClient.Create(ctx, zeroQty)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("storageSize must be greater than zero"))
+
+		negQty := newTestPolicy(ns, "neg-storage-qty", "0 3 * * *")
+		negQty.Spec.Recovery.StorageSize = resource.MustParse("-1Gi")
+		err = k8sClient.Create(ctx, negQty)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("storageSize must be greater than zero"))
+
+		zeroInt := newUnstructuredStorageSizePolicy(ns, "zero-storage-int", int64(0))
+		err = k8sClient.Create(ctx, zeroInt)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("storageSize must be greater than zero"))
+
+		posInt := newUnstructuredStorageSizePolicy(ns, "pos-storage-int", int64(1073741824))
+		Expect(k8sClient.Create(ctx, posInt)).To(Succeed())
+	})
+
+	It("requires timeouts.total to be greater than or equal to recovery and verify timeouts", func() {
+		ns := createTestNamespace("cel-timeouts")
+
+		badRecovery := newTestPolicy(ns, "bad-recovery-timeout", "0 3 * * *")
+		badRecovery.Spec.Timeouts = v1alpha1.TimeoutsSpec{
+			Recovery: &metav1.Duration{Duration: 45 * time.Minute},
+			Total:    &metav1.Duration{Duration: 30 * time.Minute},
+		}
+		err := k8sClient.Create(ctx, badRecovery)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("total timeout must be greater than or equal to recovery and verify timeouts"))
+
+		badVerify := newTestPolicy(ns, "bad-verify-timeout", "0 3 * * *")
+		badVerify.Spec.Timeouts = v1alpha1.TimeoutsSpec{
+			Verify: &metav1.Duration{Duration: 40 * time.Minute},
+			Total:  &metav1.Duration{Duration: 30 * time.Minute},
+		}
+		err = k8sClient.Create(ctx, badVerify)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("total timeout must be greater than or equal to recovery and verify timeouts"))
+
+		validEqual := newTestPolicy(ns, "valid-equal-timeout", "0 3 * * *")
+		validEqual.Spec.Timeouts = v1alpha1.TimeoutsSpec{
+			Recovery: &metav1.Duration{Duration: 30 * time.Minute},
+			Verify:   &metav1.Duration{Duration: 20 * time.Minute},
+			Total:    &metav1.Duration{Duration: 30 * time.Minute},
+		}
+		Expect(k8sClient.Create(ctx, validEqual)).To(Succeed())
+	})
+
+	It("persists spec.verify.requireRPO and defaults it to false when omitted", func() {
+		ns := createTestNamespace("cel-require-rpo")
+
+		withTrue := newTestPolicy(ns, "require-rpo-true", "0 3 * * *")
+		withTrue.Spec.Verify.RequireRPO = true
+		Expect(k8sClient.Create(ctx, withTrue)).To(Succeed())
+
+		var gotTrue v1alpha1.RecoveryPolicy
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: withTrue.Name}, &gotTrue)).To(Succeed())
+		Expect(gotTrue.Spec.Verify.RequireRPO).To(BeTrue())
+
+		withOmitted := newTestPolicy(ns, "require-rpo-default", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, withOmitted)).To(Succeed())
+
+		var gotOmitted v1alpha1.RecoveryPolicy
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: withOmitted.Name}, &gotOmitted)).To(Succeed())
+		Expect(gotOmitted.Spec.Verify.RequireRPO).To(BeFalse())
+
+		rawOmitted := &unstructured.Unstructured{}
+		rawOmitted.SetGroupVersionKind(v1alpha1.GroupVersion.WithKind("RecoveryPolicy"))
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: withOmitted.Name}, rawOmitted)).To(Succeed())
+		val, found, err := unstructured.NestedBool(rawOmitted.Object, "spec", "verify", "requireRPO")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeTrue())
+		Expect(val).To(BeFalse())
+	})
+})

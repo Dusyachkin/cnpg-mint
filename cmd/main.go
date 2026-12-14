@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -44,52 +47,56 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
-// parseWatchNamespaces parses and validates the comma-separated WATCH_NAMESPACE value.
-// Empty values and empty comma-separated entries are rejected so the manager can never
-// fall back to cluster-wide watching.
-func parseWatchNamespaces(raw string) ([]string, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, fmt.Errorf("WATCH_NAMESPACE must be non-empty")
+// parseWatchNamespace parses and validates the single-namespace WATCH_NAMESPACE value.
+// Empty values, comma-separated lists, and invalid DNS-1123 labels are rejected so the manager
+// can never fall back to cluster-wide watching or ambiguous multi-namespace mode.
+func parseWatchNamespace(raw string) (string, error) {
+	ns := strings.TrimSpace(raw)
+	if ns == "" {
+		return "", fmt.Errorf("WATCH_NAMESPACE must be non-empty")
 	}
-	seen := make(map[string]struct{})
-	var namespaces []string
-	for part := range strings.SplitSeq(raw, ",") {
-		ns := strings.TrimSpace(part)
-		if ns == "" {
-			return nil, fmt.Errorf("WATCH_NAMESPACE contains an empty namespace entry: %q", raw)
-		}
-		if _, exists := seen[ns]; exists {
-			continue
-		}
-		seen[ns] = struct{}{}
-		namespaces = append(namespaces, ns)
+	if strings.Contains(ns, ",") {
+		return "", fmt.Errorf("WATCH_NAMESPACE must specify a single namespace, got %q", raw)
 	}
-	return namespaces, nil
+	if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
+		return "", fmt.Errorf("WATCH_NAMESPACE %q is not a valid DNS-1123 label: %s", ns, strings.Join(errs, "; "))
+	}
+	return ns, nil
 }
 
-// getWatchNamespaces returns the validated namespace(s) the manager should watch.
-func getWatchNamespaces() ([]string, error) {
+// getWatchNamespace returns the validated single namespace the manager should watch.
+func getWatchNamespace() (string, error) {
 	const watchNamespaceEnvVar = "WATCH_NAMESPACE"
 	raw, found := os.LookupEnv(watchNamespaceEnvVar)
 	if !found {
-		return nil, fmt.Errorf("%s must be set", watchNamespaceEnvVar)
+		return "", fmt.Errorf("%s must be set", watchNamespaceEnvVar)
 	}
-	return parseWatchNamespaces(raw)
+	return parseWatchNamespace(raw)
 }
 
-// setupCacheNamespaces configures the cache to watch only the specified namespace(s)
+// setupCacheNamespace configures the cache to watch only the specified namespace
 // and strips ManagedFields from cached objects to reduce memory usage.
-func setupCacheNamespaces(namespaces []string) cache.Options {
-	defaultNamespaces := make(map[string]cache.Config, len(namespaces))
-	for _, ns := range namespaces {
-		if ns == "" {
-			continue
-		}
-		defaultNamespaces[ns] = cache.Config{}
-	}
+func setupCacheNamespace(ns string) cache.Options {
 	return cache.Options{
-		DefaultNamespaces: defaultNamespaces,
-		DefaultTransform:  cache.TransformStripManagedFields(),
+		DefaultNamespaces: map[string]cache.Config{
+			ns: {},
+		},
+		DefaultTransform: cache.TransformStripManagedFields(),
+	}
+}
+
+type cacheSyncWaiter interface {
+	WaitForCacheSync(ctx context.Context) bool
+}
+
+func cacheSyncReadyzCheck(w cacheSyncWaiter) healthz.Checker {
+	return func(req *http.Request) error {
+		ctx, cancel := context.WithTimeout(req.Context(), 50*time.Millisecond)
+		defer cancel()
+		if !w.WaitForCacheSync(ctx) {
+			return fmt.Errorf("informer cache not synced")
+		}
+		return nil
 	}
 }
 
@@ -177,9 +184,9 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	// Get the namespace(s) for namespace-scoped mode from WATCH_NAMESPACE environment variable.
-	// The manager will only watch and manage resources in the specified namespace(s).
-	watchNamespaces, err := getWatchNamespaces()
+	// Get the single namespace for namespace-scoped mode from WATCH_NAMESPACE environment variable.
+	// The manager will only watch and manage resources in the specified namespace.
+	watchNamespace, err := getWatchNamespace()
 	if err != nil {
 		setupLog.Error(err, "Failed to resolve WATCH_NAMESPACE")
 		os.Exit(1)
@@ -193,9 +200,9 @@ func main() {
 		LeaderElection:                enableLeaderElection,
 		LeaderElectionID:              "cf377f5f.cnpg-mint.io",
 		LeaderElectionReleaseOnCancel: true,
-		Cache:                         setupCacheNamespaces(watchNamespaces),
+		Cache:                         setupCacheNamespace(watchNamespace),
 	}
-	setupLog.Info("Watching namespace(s)", "namespaces", strings.Join(watchNamespaces, ","))
+	setupLog.Info("Watching namespace", "namespace", watchNamespace)
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), mgrOptions)
 	if err != nil {
@@ -233,14 +240,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	reaperNamespace := ""
-	if len(watchNamespaces) == 1 {
-		reaperNamespace = watchNamespaces[0]
-	}
 	if err := mgr.Add(&controller.Reaper{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
-		Namespace: reaperNamespace,
+		Namespace: watchNamespace,
 		Interval:  reaperInterval,
 	}); err != nil {
 		setupLog.Error(err, "Failed to add Reaper runnable")
@@ -252,7 +255,7 @@ func main() {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	if err := mgr.AddReadyzCheck("readyz", cacheSyncReadyzCheck(mgr.GetCache())); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
 	}

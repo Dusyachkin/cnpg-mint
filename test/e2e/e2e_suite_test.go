@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 package e2e
 
@@ -23,11 +22,11 @@ var (
 )
 
 // TestE2E runs the e2e test suite to validate the solution in an isolated environment.
-// The default setup requires Kind and CertManager.
+// The default setup requires Kind.
 //
 // To enable kubectl kuberc (use custom kubectl configurations), set: KUBECTL_KUBERC=true
 // By default, kuberc is disabled to ensure consistent test behavior across different environments.
-// To skip CertManager installation, set: CERT_MANAGER_INSTALL_SKIP=true
+// To install CertManager, set: CERT_MANAGER_INSTALL=true
 func TestE2E(t *testing.T) {
 	RegisterFailHandler(Fail)
 	_, _ = fmt.Fprintf(GinkgoWriter, "Starting cnpg-mint e2e test suite\n")
@@ -68,10 +67,10 @@ func configureKubectlKubeRC() {
 }
 
 // setupCertManager installs CertManager if needed for webhook tests.
-// Skips installation if CERT_MANAGER_INSTALL_SKIP=true or if already present.
+// Skips installation unless CERT_MANAGER_INSTALL=true or if already present.
 func setupCertManager() {
-	if os.Getenv("CERT_MANAGER_INSTALL_SKIP") == "true" {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Skipping CertManager installation (CERT_MANAGER_INSTALL_SKIP=true)\n")
+	if os.Getenv("CERT_MANAGER_INSTALL") != "true" {
+		_, _ = fmt.Fprintf(GinkgoWriter, "Skipping CertManager installation (set CERT_MANAGER_INSTALL=true to enable)\n")
 		return
 	}
 

@@ -8,6 +8,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
 
 const (
@@ -269,11 +271,11 @@ func TestFormatFailureDiagnosticsDeterministicAndTruncated(t *testing.T) {
 }
 
 func TestTruncateUTF8(t *testing.T) {
-	if got := truncateUTF8("short", 10); got != "short" {
-		t.Fatalf("truncateUTF8(short, 10) = %q, want short", got)
+	if got := naming.TruncateUTF8("short", 10); got != "short" {
+		t.Fatalf("naming.TruncateUTF8(short, 10) = %q, want short", got)
 	}
-	got := truncateUTF8("hello-мир-world", 11)
+	got := naming.TruncateUTF8("hello-мир-world", 11)
 	if len(got) > 11 || !utf8.ValidString(got) || !strings.HasSuffix(got, "...") {
-		t.Fatalf("truncateUTF8 multibyte = %q (len=%d)", got, len(got))
+		t.Fatalf("naming.TruncateUTF8 multibyte = %q (len=%d)", got, len(got))
 	}
 }

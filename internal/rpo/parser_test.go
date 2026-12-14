@@ -1,9 +1,12 @@
 package rpo
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -133,10 +136,44 @@ func TestParseRecoveryTimestampLargeJSONLine(t *testing.T) {
 	}
 }
 
+func TestParseRecoveryTimestampOversizedLineDoesNotAbort(t *testing.T) {
+	// Ensure a single >1 MiB line without markers is drained without aborting subsequent lines.
+	oversizedPadding := strings.Repeat("x", (3*1024*1024)/2) // 1.5 MiB > maxScannerBufSize
+	logs := fmt.Sprintf(
+		`{"level":"info","padding":"%s","record":{"message":"huge payload without marker"}}`+"\n"+
+			`{"level":"info","ts":"2026-12-10T23:59:11Z","logger":"postgres","msg":"record","record":{"message":"last completed transaction was at log time 2026-12-10 23:59:10.123456+00"}}`+"\n",
+		oversizedPadding,
+	)
+
+	ts, found, err := ParseRecoveryTimestamp(strings.NewReader(logs))
+	if err != nil {
+		t.Fatalf("unexpected error on oversized line: %v", err)
+	}
+	if !found {
+		t.Fatalf("expected timestamp to be found after oversized line")
+	}
+	want := time.Date(2026, 12, 10, 23, 59, 10, 123456000, time.UTC)
+	if !ts.Equal(want) {
+		t.Errorf("ts = %v, want %v", ts, want)
+	}
+}
+
 func TestParseRecoveryTimestampNilReader(t *testing.T) {
 	ts, found, err := ParseRecoveryTimestamp(nil)
 	if err != nil || found || !ts.IsZero() {
 		t.Fatalf("ParseRecoveryTimestamp(nil) = (%v, %v, %v), want (zero, false, nil)", ts, found, err)
+	}
+}
+
+func TestParseRecoveryTimestampReaderError(t *testing.T) {
+	readBoom := errors.New("stream read failed")
+	r := io.MultiReader(
+		strings.NewReader(strings.Repeat("a", maxScannerBufSize+1024)),
+		iotest.ErrReader(readBoom),
+	)
+	_, found, err := ParseRecoveryTimestamp(r)
+	if !errors.Is(err, readBoom) {
+		t.Fatalf("err = %v, want %v (found=%v)", err, readBoom, found)
 	}
 }
 

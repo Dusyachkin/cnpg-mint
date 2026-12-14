@@ -10,18 +10,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
 
 const (
 	// BarmanCloudPluginName is the CNPG-I plugin name for barman-cloud object stores.
 	BarmanCloudPluginName = "barman-cloud.cloudnative-pg.io"
-
-	// LabelPolicy identifies the RecoveryPolicy that owns a quarantine resource.
-	LabelPolicy = "cnpg-mint.io/policy"
-	// LabelRun identifies the RecoveryRun that owns a quarantine resource.
-	LabelRun = "cnpg-mint.io/run"
-	// LabelRole identifies the role of a quarantine workload (e.g. verify).
-	LabelRole = "cnpg-mint.io/role"
 
 	originExternalClusterName = "origin"
 )
@@ -102,8 +96,8 @@ func BuildQuarantineCluster(
 			Name:      clusterName,
 			Namespace: run.Namespace,
 			Labels: map[string]string{
-				LabelPolicy: policy.Name,
-				LabelRun:    run.Name,
+				naming.LabelPolicy: policy.Name,
+				naming.LabelRun:    run.Name,
 			},
 		},
 		Spec: cnpgv1.ClusterSpec{
@@ -111,7 +105,7 @@ func BuildQuarantineCluster(
 			ImageName:             policy.Spec.Recovery.ImageName,
 			ImagePullSecrets:      imagePullSecrets,
 			EnablePDB:             new(false),
-			EnableSuperuserAccess: new(true),
+			EnableSuperuserAccess: new(policy.Spec.Verify.IsEnabled()),
 			StorageConfiguration:  storageCfg,
 			Resources:             *policy.Spec.Recovery.Resources.DeepCopy(),
 			Affinity:              affinity,

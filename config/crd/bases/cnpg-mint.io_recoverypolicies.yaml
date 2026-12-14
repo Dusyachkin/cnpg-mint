@@ -258,6 +258,9 @@ spec:
                       Cluster.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: storageSize must be greater than zero
+                      rule: 'type(self) == int ? self > 0 : quantity(self).isGreaterThan(quantity(''0''))'
                   tolerations:
                     description: tolerations specifies scheduling tolerations for
                       the quarantine PostgreSQL pod.
@@ -376,6 +379,18 @@ spec:
                           up to.
                         type: string
                     type: object
+                    x-kubernetes-validations:
+                    - message: at most one of targetTime, targetLSN, targetName, or
+                        targetXID may be specified
+                      rule: '(has(self.targetTime) && size(self.targetTime) > 0 ?
+                        1 : 0) + (has(self.targetLSN) && size(self.targetLSN) > 0
+                        ? 1 : 0) + (has(self.targetName) && size(self.targetName)
+                        > 0 ? 1 : 0) + (has(self.targetXID) && size(self.targetXID)
+                        > 0 ? 1 : 0) <= 1'
+                    - message: exclusive requires targetTime, targetLSN, or targetXID
+                      rule: '!has(self.exclusive) || !self.exclusive || (has(self.targetTime)
+                        && size(self.targetTime) > 0) || (has(self.targetLSN) && size(self.targetLSN)
+                        > 0) || (has(self.targetXID) && size(self.targetXID) > 0)'
                 type: object
                 x-kubernetes-validations:
                 - message: exactly one of barmanObjectStore or plugin must be specified
@@ -422,6 +437,12 @@ spec:
                     - message: verify timeout must be a positive duration
                       rule: duration(self) > duration('0s')
                 type: object
+                x-kubernetes-validations:
+                - message: total timeout must be greater than or equal to recovery
+                    and verify timeouts
+                  rule: (!has(self.total) || !has(self.recovery) || duration(self.total)
+                    >= duration(self.recovery)) && (!has(self.total) || !has(self.verify)
+                    || duration(self.total) >= duration(self.verify))
               verify:
                 default: {}
                 description: verify defines DR verification checks (RTO/RPO, pg_amcheck,
@@ -497,6 +518,12 @@ spec:
                       nodeSelector constrains scheduling of the verification Job pod.
                       Falls back to recovery.nodeSelector when unset.
                     type: object
+                  requireRPO:
+                    default: false
+                    description: |-
+                      requireRPO fails verification when no recoveryPointTime can be extracted from recovery logs
+                      (e.g. quiet databases with no WAL activity after base backup).
+                    type: boolean
                   resources:
                     description: |-
                       resources specifies compute requests and limits for the verification worker container.

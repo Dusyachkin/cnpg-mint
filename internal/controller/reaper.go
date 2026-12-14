@@ -133,7 +133,7 @@ func (r *Reaper) enforceTimeouts(
 		run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
 		run.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseFailed
 		run.Status.PhaseStartedAt = &metav1.Time{Time: now}
-		run.Status.Message = truncateUTF8(msg, maxStatusMsgBytes)
+		run.Status.Message = naming.TruncateUTF8(msg, maxStatusMsgBytes)
 		if err := r.Client.Status().Update(ctx, run); err != nil {
 			if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 				return err
@@ -158,8 +158,8 @@ func (r *Reaper) enrichTimeoutDiagnostics(ctx context.Context, run *v1alpha1.Rec
 		clusterPhase, pods := collectFailureDiagnostics(ctx, r.reader(), run.Namespace, run.Status.ClusterName, jobName)
 		return formatFailureDiagnostics(reason, clusterPhase, pods)
 	case "", v1alpha1.RecoveryRunPhasePending, v1alpha1.RecoveryRunPhaseQueued,
-		v1alpha1.RecoveryRunPhaseCleaningUp, v1alpha1.RecoveryRunPhaseDrillOnlySucceeded,
-		v1alpha1.RecoveryRunPhaseFailed:
+		v1alpha1.RecoveryRunPhaseCleaningUp, v1alpha1.RecoveryRunPhaseSucceeded,
+		v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, v1alpha1.RecoveryRunPhaseFailed:
 		return reason
 	}
 	return reason
@@ -309,7 +309,8 @@ func checkRunTimeout(run *v1alpha1.RecoveryRun, timeouts v1alpha1.TimeoutsSpec, 
 			return totalTimeoutMsg
 		}
 	case "", v1alpha1.RecoveryRunPhasePending, v1alpha1.RecoveryRunPhaseCleaningUp,
-		v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, v1alpha1.RecoveryRunPhaseFailed:
+		v1alpha1.RecoveryRunPhaseSucceeded, v1alpha1.RecoveryRunPhaseDrillOnlySucceeded,
+		v1alpha1.RecoveryRunPhaseFailed:
 		return ""
 	}
 	return ""

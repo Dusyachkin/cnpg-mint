@@ -2,8 +2,8 @@ apiVersion: v2
 name: cnpg-mint
 description: Automated disaster recovery verification operator for CloudNativePG
 type: application
-version: 0.1.4
-appVersion: "v0.1.4"
+version: 0.1.5
+appVersion: "v0.1.5"
 kubeVersion: ">=1.28.0-0"
 icon: https://raw.githubusercontent.com/Dusyachkin/cnpg-mint/main/assets/icon.svg
 home: https://github.com/Dusyachkin/cnpg-mint
@@ -40,9 +40,9 @@ annotations:
   artifacthub.io/containsSecurityUpdates: "true"
   artifacthub.io/images: |
     - name: cnpg-mint
-      image: ghcr.io/dusyachkin/cnpg-mint:v0.1.4
+      image: ghcr.io/dusyachkin/cnpg-mint:v0.1.5
     - name: cnpg-mint-worker
-      image: ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.4
+      image: ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.5
   artifacthub.io/links: |
     - name: Documentation
       url: https://github.com/Dusyachkin/cnpg-mint#readme
@@ -52,12 +52,12 @@ annotations:
       url: https://github.com/Dusyachkin/cnpg-mint/blob/main/SECURITY.md
   artifacthub.io/changes: |
     - kind: security
-      description: Rebuilt cnpg-mint-worker as a shell-less chiseled Alpine 3.25 distroless image (~28.8 MB, 0 Trivy CVEs) and upgraded golang.org/x/net to v0.65.0
-    - kind: security
-      description: Enforced strict WATCH_NAMESPACE validation rejecting empty or blank entries so the manager never falls back to cluster-wide watching
+      description: Restricted RecoveryPolicy RBAC to get/list/watch + finalizers update, disabled superuser access on quarantine Clusters when verify is disabled, and enforced single-namespace WATCH_NAMESPACE
     - kind: added
-      description: Added policy_namespace label to cnpg_mint_runs_total and CnpgMintRunFailures alert annotations for multi-namespace metric joins
-    - kind: fixed
-      description: Eliminated duplicate cleanup Delete calls and logs, read verify Job pod termination results via uncached APIReader, patched finalizer additions, and handled 409/NotFound quietly across reconcilers and Reaper
+      description: Added spec.verify.requireRPO, CEL XValidation rules on RecoveryPolicy and RecoveryRun, and policy Prometheus gauges (cnpg_mint_policy_schedule_valid, cnpg_mint_policy_suspended, cnpg_mint_policy_created_timestamp_seconds) with CnpgMintScheduleInvalid alert
     - kind: changed
-      description: Switched manager logs to structured JSON by default, stripped ManagedFields from informer cache, enabled LeaderElectionReleaseOnCancel, and pre-filtered RPO recovery logs for ~6x faster parsing
+      description: Renamed canonical terminal success phase to Succeeded (preserving DrillOnlySucceeded compatibility), measured RPO from RecoveryStartedAt, and enabled API server [443, 6443] and Prometheus metricsIngress by default in quarantineNetworkPolicies
+    - kind: removed
+      description: Removed controller.watchNamespaces Helm value in favor of strict 1 operator = 1 quarantine namespace isolation
+    - kind: fixed
+      description: Hardened streaming RPO log parser (>64 KiB lines), fail-closed worker termination result parsing and early RPO log-read persistence, pgx readiness/cleanup timeouts, assertion-first worker execution, queue fail-fast on invalid Clusters, cron suspend/2h window/long-name hashing, /readyz cache sync, and default metrics.port resolution

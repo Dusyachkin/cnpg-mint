@@ -12,7 +12,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
-	"github.com/Dusyachkin/cnpg-mint/internal/cnpg"
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 	"github.com/Dusyachkin/cnpg-mint/internal/worker"
 )
@@ -21,13 +20,18 @@ func (r *RecoveryRunReconciler) readVerifyWorkerResult(
 	ctx context.Context,
 	namespace, jobName, runName string,
 	jobComplete bool,
-) worker.Result {
+) (worker.Result, error) {
 	var pods corev1.PodList
-	if err := r.reader().List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{jobNameLabel: jobName}); err == nil && len(pods.Items) == 0 {
-		_ = r.reader().List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{
-			naming.LabelRun: runName,
-			cnpg.LabelRole:  "verify",
-		})
+	if err := r.reader().List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{jobNameLabel: jobName}); err != nil {
+		return worker.Result{}, err
+	}
+	if len(pods.Items) == 0 {
+		if err := r.reader().List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{
+			naming.LabelRun:  runName,
+			naming.LabelRole: "verify",
+		}); err != nil {
+			return worker.Result{}, err
+		}
 	}
 
 	var termMsg string
@@ -53,22 +57,30 @@ func (r *RecoveryRunReconciler) readVerifyWorkerResult(
 	if termMsg != "" {
 		var res worker.Result
 		if err := json.Unmarshal([]byte(termMsg), &res); err == nil {
-			return res
+			return res, nil
+		}
+		if jobComplete {
+			return worker.Result{
+				Passed:           false,
+				AmcheckPassed:    false,
+				AssertionsPassed: false,
+				Message:          "Verification worker wrote invalid JSON termination result",
+			}, nil
 		}
 	}
 
 	if jobComplete {
 		return worker.Result{
-			Passed:           true,
-			AmcheckPassed:    true,
-			AssertionsPassed: true,
-			Message:          "Verification Job completed",
-		}
+			Passed:           false,
+			AmcheckPassed:    false,
+			AssertionsPassed: false,
+			Message:          "Verification worker exited without valid JSON termination result",
+		}, nil
 	}
 	return worker.Result{
 		Passed:  false,
 		Message: genericVerifyFailureMsg,
-	}
+	}, nil
 }
 
 func formatVerifyMessage(overallPassed bool, workerRes worker.Result, threshPassed bool, threshMsg string) string {
@@ -92,16 +104,24 @@ func formatVerifyMessage(overallPassed bool, workerRes worker.Result, threshPass
 	return strings.Join(parts, "; ")
 }
 
-func checkThresholds(verify v1alpha1.VerifySpec, rtoSeconds int64, rpoSeconds *int64) (bool, string) {
+func checkThresholds(verify v1alpha1.VerifySpec, rtoSeconds int64, rpoSeconds *int64, rpoLogReadFailed bool) (bool, string) {
 	var violations []string
 	if verify.RTOThreshold != nil && verify.RTOThreshold.Duration > 0 {
 		if time.Duration(rtoSeconds)*time.Second > verify.RTOThreshold.Duration {
 			violations = append(violations, fmt.Sprintf("RTO %ds exceeded threshold %s", rtoSeconds, verify.RTOThreshold.Duration))
 		}
 	}
-	if verify.RPOThreshold != nil && verify.RPOThreshold.Duration > 0 && rpoSeconds != nil {
-		if time.Duration(*rpoSeconds)*time.Second > verify.RPOThreshold.Duration {
+	hasRPOThreshold := verify.RPOThreshold != nil && verify.RPOThreshold.Duration > 0
+	if rpoSeconds != nil {
+		if hasRPOThreshold && time.Duration(*rpoSeconds)*time.Second > verify.RPOThreshold.Duration {
 			violations = append(violations, fmt.Sprintf("RPO %ds exceeded threshold %s", *rpoSeconds, verify.RPOThreshold.Duration))
+		}
+	} else {
+		switch {
+		case rpoLogReadFailed && (hasRPOThreshold || verify.RequireRPO):
+			violations = append(violations, "RPO could not be verified: failed to read PostgreSQL recovery logs")
+		case verify.RequireRPO:
+			violations = append(violations, "RPO timestamp required (requireRPO=true), none found in recovery logs")
 		}
 	}
 	if len(violations) > 0 {

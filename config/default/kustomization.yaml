@@ -1,5 +1,5 @@
 # Adds namespace to all resources.
-namespace: cnpg-mint-system
+namespace: cnpg-mint-quarantine
 
 # Value of this field is prepended to the
 # names of all resources, e.g. a deployment named

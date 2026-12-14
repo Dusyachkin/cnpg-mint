@@ -6,11 +6,14 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/yaml"
 )
@@ -19,10 +22,12 @@ const (
 	releaseName      = "cnpg-mint"
 	pgPolicyName     = "cnpg-mint-pg-policy"
 	verifyJobPolicy  = "cnpg-mint-verify-job-policy"
+	managerPolicy    = "cnpg-mint-manager-policy"
 	storageNamespace = "storage"
+	helmSetFlag      = "--set"
 )
 
-func renderChart(t *testing.T, extraArgs ...string) string {
+func runHelmTemplate(t *testing.T, extraArgs ...string) (string, error) {
 	t.Helper()
 
 	if _, err := exec.LookPath("helm"); err != nil {
@@ -36,10 +41,17 @@ func renderChart(t *testing.T, extraArgs ...string) string {
 
 	cmd := exec.Command("helm", args...)
 	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func renderChart(t *testing.T, extraArgs ...string) string {
+	t.Helper()
+
+	out, err := runHelmTemplate(t, extraArgs...)
 	if err != nil {
-		t.Fatalf("helm template failed: %v\n%s", err, string(out))
+		t.Fatalf("helm template failed: %v\n%s", err, out)
 	}
-	return string(out)
+	return out
 }
 
 func decodeManifests(t *testing.T, rendered string) []unstructured.Unstructured {
@@ -85,6 +97,64 @@ func decodeNetworkPolicies(t *testing.T, rendered string) map[string]*networking
 		policies[np.Name] = &cp
 	}
 	return policies
+}
+
+func decodeDeployment(t *testing.T, rendered string) *appsv1.Deployment {
+	t.Helper()
+
+	dec := yaml.NewYAMLOrJSONDecoder(bytes.NewBufferString(rendered), 4096)
+	for {
+		var dep appsv1.Deployment
+		err := dec.Decode(&dep)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("decode Deployment failed: %v", err)
+		}
+		if dep.Kind == "Deployment" {
+			return &dep
+		}
+	}
+	t.Fatal("expected Deployment to be rendered")
+	return nil
+}
+
+func decodeService(t *testing.T, rendered, name string) *corev1.Service {
+	t.Helper()
+
+	dec := yaml.NewYAMLOrJSONDecoder(bytes.NewBufferString(rendered), 4096)
+	for {
+		var svc corev1.Service
+		err := dec.Decode(&svc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("decode Service failed: %v", err)
+		}
+		if svc.Kind == "Service" && svc.Name == name {
+			return &svc
+		}
+	}
+	t.Fatalf("expected Service %s to be rendered", name)
+	return nil
+}
+
+func assertTCPPorts(t *testing.T, context string, ports []networkingv1.NetworkPolicyPort, want ...int32) {
+	t.Helper()
+
+	if len(ports) != len(want) {
+		t.Fatalf("%s ports len = %d, want %d (%v): %+v", context, len(ports), len(want), want, ports)
+	}
+	for i, w := range want {
+		if ports[i].Port == nil || ports[i].Port.IntVal != w {
+			t.Errorf("%s port[%d] = %v, want %d", context, i, ports[i].Port, w)
+		}
+		if ports[i].Protocol == nil || *ports[i].Protocol != corev1.ProtocolTCP {
+			t.Errorf("%s port[%d] protocol = %v, want TCP", context, i, ports[i].Protocol)
+		}
+	}
 }
 
 func assertVerifyJobPolicyIsolated(t *testing.T, policies map[string]*networkingv1.NetworkPolicy) {
@@ -262,6 +332,10 @@ func TestHelmChart_ServiceMonitorAndPrometheusRule(t *testing.T) {
 			"more than 1209600 seconds",
 			"CNPG DR verification runs failed in the last 24h ({{ $labels.policy_namespace }}/{{ $labels.policy }})",
 			"RecoveryPolicy {{ $labels.policy }} in namespace {{ $labels.policy_namespace }} recorded",
+			"CnpgMintScheduleInvalid",
+			"cnpg_mint_policy_schedule_valid == 0",
+			"cnpg_mint_policy_created_timestamp_seconds",
+			"cnpg_mint_policy_suspended == 0",
 		} {
 			if !strings.Contains(rendered, want) {
 				t.Errorf("rendered PrometheusRule missing %q", want)
@@ -275,5 +349,230 @@ func TestHelmChart_ServiceMonitorAndPrometheusRule(t *testing.T) {
 				t.Errorf("rendered PrometheusRule must not contain %q", forbidden)
 			}
 		}
+	})
+}
+
+func TestHelmChart_MetricsPortResolution(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		wantArg  string
+		wantPort int32
+		wantName string
+	}{
+		{
+			name:     "default secure metrics uses 8443",
+			wantArg:  "--metrics-bind-address=:8443",
+			wantPort: 8443,
+			wantName: "https",
+		},
+		{
+			name:     "metrics.secure=false defaults to 8080",
+			args:     []string{helmSetFlag, "metrics.secure=false"},
+			wantArg:  "--metrics-bind-address=:8080",
+			wantPort: 8080,
+			wantName: "http",
+		},
+		{
+			name:     "explicit metrics.port overrides insecure default",
+			args:     []string{helmSetFlag, "metrics.secure=false", helmSetFlag, "metrics.port=9090"},
+			wantArg:  "--metrics-bind-address=:9090",
+			wantPort: 9090,
+			wantName: "http",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rendered := renderChart(t, tc.args...)
+
+			dep := decodeDeployment(t, rendered)
+			if len(dep.Spec.Template.Spec.Containers) == 0 {
+				t.Fatal("expected at least 1 container in Deployment")
+			}
+			container := dep.Spec.Template.Spec.Containers[0]
+			if !slices.Contains(container.Args, tc.wantArg) {
+				t.Errorf("Deployment args %v missing %q", container.Args, tc.wantArg)
+			}
+
+			var foundContainerPort bool
+			for _, p := range container.Ports {
+				if p.Name == tc.wantName && p.ContainerPort == tc.wantPort {
+					foundContainerPort = true
+					break
+				}
+			}
+			if !foundContainerPort {
+				t.Errorf("Deployment ports %+v missing %s:%d", container.Ports, tc.wantName, tc.wantPort)
+			}
+
+			svc := decodeService(t, rendered, "cnpg-mint-metrics")
+			if len(svc.Spec.Ports) != 1 {
+				t.Fatalf("Service ports len = %d, want 1", len(svc.Spec.Ports))
+			}
+			sp := svc.Spec.Ports[0]
+			if sp.Port != tc.wantPort || sp.Name != tc.wantName || sp.TargetPort.StrVal != tc.wantName {
+				t.Errorf("Service port = %+v, want port=%d name=%s targetPort=%s",
+					sp, tc.wantPort, tc.wantName, tc.wantName)
+			}
+		})
+	}
+}
+
+func TestHelmChart_DeploymentWatchNamespaceDownwardAPIOnly(t *testing.T) {
+	t.Run("WATCH_NAMESPACE binds metadata.namespace via downward API", func(t *testing.T) {
+		rendered := renderChart(t)
+		dep := decodeDeployment(t, rendered)
+		if len(dep.Spec.Template.Spec.Containers) == 0 {
+			t.Fatal("expected at least 1 container in Deployment")
+		}
+
+		var watchEnv *corev1.EnvVar
+		for i := range dep.Spec.Template.Spec.Containers[0].Env {
+			env := &dep.Spec.Template.Spec.Containers[0].Env[i]
+			if env.Name == "WATCH_NAMESPACE" {
+				watchEnv = env
+				break
+			}
+		}
+		if watchEnv == nil {
+			t.Fatal("expected WATCH_NAMESPACE env var in manager container")
+		}
+		if watchEnv.Value != "" {
+			t.Errorf("WATCH_NAMESPACE Value = %q, want empty (must use ValueFrom)", watchEnv.Value)
+		}
+		if watchEnv.ValueFrom == nil || watchEnv.ValueFrom.FieldRef == nil ||
+			watchEnv.ValueFrom.FieldRef.FieldPath != "metadata.namespace" {
+			t.Errorf("WATCH_NAMESPACE ValueFrom = %+v, want FieldRef metadata.namespace", watchEnv.ValueFrom)
+		}
+	})
+
+	t.Run("controller.watchNamespaces is rejected by values schema", func(t *testing.T) {
+		out, err := runHelmTemplate(t, helmSetFlag, "controller.watchNamespaces=foo")
+		if err == nil {
+			t.Fatalf("expected helm template to reject controller.watchNamespaces, but it succeeded:\n%s", out)
+		}
+	})
+}
+
+func requirePolicy(
+	t *testing.T,
+	policies map[string]*networkingv1.NetworkPolicy,
+	name string,
+) *networkingv1.NetworkPolicy {
+	t.Helper()
+
+	np, ok := policies[name]
+	if !ok {
+		t.Fatalf("expected %s to be rendered", name)
+	}
+	return np
+}
+
+func requireSingleIngressNamespaceSelector(
+	t *testing.T,
+	np *networkingv1.NetworkPolicy,
+	name string,
+) *metav1.LabelSelector {
+	t.Helper()
+
+	if len(np.Spec.Ingress) != 1 || len(np.Spec.Ingress[0].From) != 1 {
+		t.Fatalf("%s ingress = %+v, want 1 rule with 1 peer", name, np.Spec.Ingress)
+	}
+	sel := np.Spec.Ingress[0].From[0].NamespaceSelector
+	if sel == nil {
+		t.Fatalf("%s ingress[0].from[0].namespaceSelector is nil, want non-nil", name)
+	}
+	return sel
+}
+
+func assertEgressRuleCountAndAPIPorts(
+	t *testing.T,
+	np *networkingv1.NetworkPolicy,
+	name string,
+	wantPorts ...int32,
+) {
+	t.Helper()
+
+	if len(np.Spec.Egress) != 2 {
+		t.Fatalf("%s egress len = %d, want 2 (DNS + kubeApiServer)", name, len(np.Spec.Egress))
+	}
+	assertTCPPorts(t, name+" kubeApiServer", np.Spec.Egress[1].Ports, wantPorts...)
+}
+
+func TestHelmChart_QuarantineNetworkPolicies_MetricsIngressAndApiPorts(t *testing.T) {
+	t.Run("default enables open metrics ingress on 8443 and allows API ports 443 and 6443", func(t *testing.T) {
+		rendered := renderChart(t,
+			helmSetFlag, "quarantineNetworkPolicies.enabled=true",
+			helmSetFlag, "quarantineNetworkPolicies.kubeApiServer.cidrs[0]=198.51.100.10/32",
+		)
+		policies := decodeNetworkPolicies(t, rendered)
+
+		mgrNP := requirePolicy(t, policies, managerPolicy)
+		wantTypes := []networkingv1.PolicyType{
+			networkingv1.PolicyTypeEgress,
+			networkingv1.PolicyTypeIngress,
+		}
+		if !slices.Equal(mgrNP.Spec.PolicyTypes, wantTypes) {
+			t.Errorf("%s policyTypes = %v, want %v", managerPolicy, mgrNP.Spec.PolicyTypes, wantTypes)
+		}
+		sel := requireSingleIngressNamespaceSelector(t, mgrNP, managerPolicy)
+		if len(sel.MatchLabels) != 0 || len(sel.MatchExpressions) != 0 {
+			t.Errorf("%s default namespaceSelector = %+v, want empty {}", managerPolicy, sel)
+		}
+		assertTCPPorts(t, managerPolicy+" ingress", mgrNP.Spec.Ingress[0].Ports, 8443)
+		assertEgressRuleCountAndAPIPorts(t, mgrNP, managerPolicy, 443, 6443)
+
+		pgNP := requirePolicy(t, policies, pgPolicyName)
+		assertEgressRuleCountAndAPIPorts(t, pgNP, pgPolicyName, 443, 6443)
+	})
+
+	t.Run("metricsIngress.enabled=false disables manager ingress", func(t *testing.T) {
+		rendered := renderChart(t,
+			helmSetFlag, "quarantineNetworkPolicies.enabled=true",
+			helmSetFlag, "quarantineNetworkPolicies.metricsIngress.enabled=false",
+		)
+		policies := decodeNetworkPolicies(t, rendered)
+		mgrNP := requirePolicy(t, policies, managerPolicy)
+		wantTypes := []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}
+		if !slices.Equal(mgrNP.Spec.PolicyTypes, wantTypes) {
+			t.Errorf("%s policyTypes = %v, want %v", managerPolicy, mgrNP.Spec.PolicyTypes, wantTypes)
+		}
+		if len(mgrNP.Spec.Ingress) != 0 {
+			t.Errorf("%s ingress len = %d, want 0", managerPolicy, len(mgrNP.Spec.Ingress))
+		}
+	})
+
+	t.Run("metricsIngress.namespaceSelector restricts ingress matchLabels", func(t *testing.T) {
+		rendered := renderChart(t,
+			helmSetFlag, "quarantineNetworkPolicies.enabled=true",
+			helmSetFlag, "quarantineNetworkPolicies.metricsIngress.namespaceSelector.matchLabels.monitoring=true",
+		)
+		policies := decodeNetworkPolicies(t, rendered)
+		mgrNP := requirePolicy(t, policies, managerPolicy)
+		sel := requireSingleIngressNamespaceSelector(t, mgrNP, managerPolicy)
+		if len(sel.MatchLabels) != 1 || sel.MatchLabels["monitoring"] != "true" {
+			t.Errorf("%s namespaceSelector = %+v, want matchLabels {monitoring: \"true\"}", managerPolicy, sel)
+		}
+	})
+
+	t.Run("legacy kubeApiServer.port and metricsIngressNamespaceSelector remain supported", func(t *testing.T) {
+		rendered := renderChart(t,
+			helmSetFlag, "quarantineNetworkPolicies.enabled=true",
+			"--set-json", "quarantineNetworkPolicies.kubeApiServer.ports=[]",
+			helmSetFlag, "quarantineNetworkPolicies.kubeApiServer.port=6443",
+			helmSetFlag, "quarantineNetworkPolicies.kubeApiServer.cidrs[0]=198.51.100.10/32",
+			helmSetFlag, "quarantineNetworkPolicies.metricsIngress.enabled=false",
+			helmSetFlag, "quarantineNetworkPolicies.metricsIngressNamespaceSelector.matchLabels.metrics=enabled",
+		)
+		policies := decodeNetworkPolicies(t, rendered)
+		mgrNP := requirePolicy(t, policies, managerPolicy)
+		sel := requireSingleIngressNamespaceSelector(t, mgrNP, managerPolicy)
+		if sel.MatchLabels["metrics"] != "enabled" {
+			t.Errorf("legacy namespaceSelector = %+v, want matchLabels {metrics: enabled}", sel)
+		}
+		assertEgressRuleCountAndAPIPorts(t, mgrNP, managerPolicy+" legacy", 6443)
+		pgNP := requirePolicy(t, policies, pgPolicyName)
+		assertEgressRuleCountAndAPIPorts(t, pgNP, pgPolicyName+" legacy", 6443)
 	})
 }

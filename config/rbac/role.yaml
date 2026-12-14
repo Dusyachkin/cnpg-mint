@@ -35,15 +35,17 @@ rules:
   - cnpg-mint.io
   resources:
   - recoverypolicies
-  - recoveryruns
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
+- apiGroups:
+  - cnpg-mint.io
+  resources:
+  - recoverypolicies/finalizers
+  - recoveryruns/finalizers
+  verbs:
+  - update
 - apiGroups:
   - cnpg-mint.io
   resources:
@@ -56,9 +58,15 @@ rules:
 - apiGroups:
   - cnpg-mint.io
   resources:
-  - recoveryruns/finalizers
+  - recoveryruns
   verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
   - update
+  - watch
 - apiGroups:
   - postgresql.cnpg.io
   resources:

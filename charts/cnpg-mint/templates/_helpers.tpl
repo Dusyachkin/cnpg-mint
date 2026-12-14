@@ -93,3 +93,27 @@ Effective metrics port name
 {{- define "cnpg-mint.metricsPortName" -}}
 {{- if .Values.metrics.secure }}https{{- else }}http{{- end }}
 {{- end }}
+
+{{/*
+Kubernetes API server egress rule for quarantine NetworkPolicies
+*/}}
+{{- define "cnpg-mint.kubeApiServerEgressRule" -}}
+{{- $apiPorts := .Values.quarantineNetworkPolicies.kubeApiServer.ports -}}
+{{- if and (empty $apiPorts) .Values.quarantineNetworkPolicies.kubeApiServer.port -}}
+{{- $apiPorts = list .Values.quarantineNetworkPolicies.kubeApiServer.port -}}
+{{- end -}}
+{{- with .Values.quarantineNetworkPolicies.kubeApiServer.cidrs -}}
+- to:
+    {{- range . }}
+    - ipBlock:
+        cidr: {{ . | quote }}
+    {{- end }}
+  {{- with $apiPorts }}
+  ports:
+    {{- range . }}
+    - protocol: TCP
+      port: {{ . }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- end }}

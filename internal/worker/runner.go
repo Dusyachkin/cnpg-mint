@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
 
 const (
@@ -64,10 +65,8 @@ type Result struct {
 // ExecFunc executes an external command, returning captured stderr, exit code, and error.
 type ExecFunc func(ctx context.Context, name string, args ...string) (stderr []byte, exitCode int, err error)
 
-// AssertionExecutor executes a single read-only SQL assertion against PostgreSQL.
-type AssertionExecutor interface {
-	ExecuteAssertion(ctx context.Context, assertion v1alpha1.SQLAssertion, statementTimeout time.Duration) error
-}
+// AssertionFunc executes a single read-only SQL assertion against PostgreSQL.
+type AssertionFunc func(ctx context.Context, assertion v1alpha1.SQLAssertion, statementTimeout time.Duration) error
 
 // DefaultExec runs a command via os/exec, discarding stdout so raw row data is never captured.
 func DefaultExec(ctx context.Context, name string, args ...string) ([]byte, int, error) {
@@ -87,13 +86,10 @@ func DefaultExec(ctx context.Context, name string, args ...string) ([]byte, int,
 	return stderr.Bytes(), -1, err
 }
 
-// PGXAssertionExecutor executes SQL assertions using pgx/v5 in a READ ONLY transaction.
-type PGXAssertionExecutor struct{}
-
-// ExecuteAssertion connects to assertion.Database using PG* environment variables,
+// ExecutePGXAssertion connects to assertion.Database using PG* environment variables,
 // opens a READ ONLY transaction, sets LOCAL statement_timeout, and enforces the
 // fail-closed contract: exactly 1 row, 1 column, non-null bool == true.
-func (e *PGXAssertionExecutor) ExecuteAssertion(
+func ExecutePGXAssertion(
 	ctx context.Context,
 	assertion v1alpha1.SQLAssertion,
 	statementTimeout time.Duration,
@@ -103,13 +99,18 @@ func (e *PGXAssertionExecutor) ExecuteAssertion(
 		return fmt.Errorf("parse postgres config: %w", err)
 	}
 	connCfg.Database = assertion.Database
+	if connCfg.ConnectTimeout == 0 {
+		connCfg.ConnectTimeout = 10 * time.Second
+	}
 
 	conn, err := pgx.ConnectConfig(ctx, connCfg)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		_ = conn.Close(ctx)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = conn.Close(cleanupCtx)
 	}()
 
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
@@ -117,7 +118,9 @@ func (e *PGXAssertionExecutor) ExecuteAssertion(
 		return err
 	}
 	defer func() {
-		_ = tx.Rollback(ctx)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanupCtx)
 	}()
 
 	timeoutSQL := fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", statementTimeout.Milliseconds())
@@ -181,7 +184,7 @@ func evaluateAssertionRows(rows pgx.Rows) error {
 type Runner struct {
 	Config    Config
 	Exec      ExecFunc
-	Executor  AssertionExecutor
+	Executor  AssertionFunc
 	WaitReady func(ctx context.Context) error
 }
 
@@ -190,7 +193,7 @@ func NewRunner(cfg Config) *Runner {
 	return &Runner{
 		Config:    cfg,
 		Exec:      DefaultExec,
-		Executor:  &PGXAssertionExecutor{},
+		Executor:  ExecutePGXAssertion,
 		WaitReady: DefaultWaitReady,
 	}
 }
@@ -198,6 +201,13 @@ func NewRunner(cfg Config) *Runner {
 // DefaultWaitReady waits up to 45s for PostgreSQL to accept TLS connections on PGHOST:PGPORT,
 // absorbing brief kube-proxy EndpointSlice propagation or CNPG post-promotion reload races.
 func DefaultWaitReady(ctx context.Context) error {
+	return waitReady(ctx, 45*time.Second, 2*time.Second, 5*time.Second, 1500*time.Millisecond)
+}
+
+func waitReady(
+	ctx context.Context,
+	totalTimeout, dialTimeout, connectTimeout, retryInterval time.Duration,
+) error {
 	host := os.Getenv("PGHOST")
 	port := os.Getenv("PGPORT")
 	if host == "" {
@@ -206,26 +216,31 @@ func DefaultWaitReady(ctx context.Context) error {
 	if port == "" {
 		port = "5432"
 	}
+	pgCfg, cfgErr := pgx.ParseConfig("")
+	if cfgErr != nil {
+		return fmt.Errorf("invalid postgres configuration: %w", cfgErr)
+	}
+	pgCfg.Database = "postgres"
+
 	addr := net.JoinHostPort(host, port)
-	deadline := time.Now().Add(45 * time.Second)
+	deadline := time.Now().Add(totalTimeout)
 	var lastErr error
 	for {
-		dialer := net.Dialer{Timeout: 2 * time.Second}
+		dialer := net.Dialer{Timeout: dialTimeout}
 		conn, err := dialer.DialContext(ctx, "tcp", addr)
 		if err == nil {
 			_ = conn.Close()
-			pgCfg, cfgErr := pgx.ParseConfig("")
-			if cfgErr == nil {
-				pgCfg.Database = "postgres"
-				pgConn, pgErr := pgx.ConnectConfig(ctx, pgCfg)
-				if pgErr == nil {
-					_ = pgConn.Close(ctx)
-					return nil
-				}
-				lastErr = pgErr
-			} else {
+			attemptCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+			pgConn, pgErr := pgx.ConnectConfig(attemptCtx, pgCfg)
+			if pgErr == nil {
+				cancel()
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = pgConn.Close(cleanupCtx)
+				cleanupCancel()
 				return nil
 			}
+			cancel()
+			lastErr = pgErr
 		} else {
 			lastErr = err
 		}
@@ -235,12 +250,12 @@ func DefaultWaitReady(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(retryInterval):
 		}
 	}
 }
 
-// Run executes pg_amcheck and all configured SQL assertions, returning a sanitized Result.
+// Run executes configured SQL assertions and pg_amcheck, returning a sanitized Result.
 func (r *Runner) Run(ctx context.Context) Result {
 	res := Result{
 		AmcheckPassed:    true,
@@ -253,23 +268,23 @@ func (r *Runner) Run(ctx context.Context) Result {
 				Passed:           false,
 				AmcheckPassed:    false,
 				AssertionsPassed: false,
-				Message:          sanitizeShortText(err.Error(), maxGeneralErrBytes),
+				Message:          sanitizeConnectError(err),
 			}
 		}
 	}
 
 	var failures []string
 
-	// 1. Run pg_amcheck
-	if errMsg := r.runAmcheck(ctx); errMsg != "" {
-		res.AmcheckPassed = false
-		failures = append(failures, errMsg)
-	}
-
-	// 2. Run SQL assertions
+	// 1. Run SQL assertions first for fast feedback on data integrity.
 	if errMsgs := r.runAssertions(ctx); len(errMsgs) > 0 {
 		res.AssertionsPassed = false
 		failures = append(failures, errMsgs...)
+	}
+
+	// 2. Run pg_amcheck.
+	if errMsg := r.runAmcheck(ctx); errMsg != "" {
+		res.AmcheckPassed = false
+		failures = append(failures, errMsg)
 	}
 
 	res.Passed = res.AmcheckPassed && res.AssertionsPassed
@@ -340,7 +355,7 @@ func (r *Runner) runAssertions(ctx context.Context) []string {
 
 	executor := r.Executor
 	if executor == nil {
-		executor = &PGXAssertionExecutor{}
+		executor = ExecutePGXAssertion
 	}
 
 	var failures []string
@@ -349,7 +364,7 @@ func (r *Runner) runAssertions(ctx context.Context) []string {
 			failures = append(failures, fmt.Sprintf("assertion %q failed: invalid assertion config", assertion.Name))
 			continue
 		}
-		if err := executor.ExecuteAssertion(ctx, assertion, timeout); err != nil {
+		if err := executor(ctx, assertion, timeout); err != nil {
 			failures = append(failures, sanitizeAssertionError(assertion.Name, err))
 		}
 	}
@@ -371,6 +386,14 @@ func validateStatementTimeout(raw string) (time.Duration, error) {
 		return 0, errors.New("must be <= 24h")
 	}
 	return d, nil
+}
+
+// sanitizeConnectError formats WaitReady errors without leaking Postgres Message or Detail.
+func sanitizeConnectError(err error) string {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		return fmt.Sprintf("postgres readiness failed (SQLSTATE %s)", pgErr.Code)
+	}
+	return sanitizeShortText(err.Error(), maxGeneralErrBytes)
 }
 
 // sanitizeAssertionError formats assertion failures without leaking PII, Postgres DETAIL, or column values.
@@ -438,21 +461,7 @@ func sanitizeShortText(s string, maxBytes int) string {
 	if len(out) <= maxBytes {
 		return out
 	}
-	return truncateUTF8(out, maxBytes)
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	if maxBytes <= 3 {
-		return s[:maxBytes]
-	}
-	limit := maxBytes - 3
-	for limit > 0 && !utf8.RuneStart(s[limit]) {
-		limit--
-	}
-	return s[:limit] + "..."
+	return naming.TruncateUTF8(out, maxBytes)
 }
 
 // WriteTerminationResult serializes res as JSON and writes it to path,

@@ -16,11 +16,14 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
+	k8stesting "k8s.io/client-go/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -152,8 +155,27 @@ func (w *conflictInjectingStatusWriter) Update(
 	return w.SubResourceWriter.Update(callCtx, obj, opts...)
 }
 
+type clusterCreateErrorClient struct {
+	client.Client
+	targetClusterName string
+	err               error
+}
+
+func (c *clusterCreateErrorClient) Create(
+	callCtx context.Context,
+	obj client.Object,
+	opts ...client.CreateOption,
+) error {
+	if cluster, ok := obj.(*cnpgv1.Cluster); ok &&
+		(c.targetClusterName == "" || cluster.Name == c.targetClusterName) &&
+		c.err != nil {
+		return c.err
+	}
+	return c.Client.Create(callCtx, obj, opts...)
+}
+
 var _ = Describe("RecoveryRun Controller", func() {
-	It("drives a full happy path Pending -> Queued -> Restoring -> Verifying -> CleaningUp -> DrillOnlySucceeded", func() {
+	It("drives a full happy path Pending -> Queued -> Restoring -> Verifying -> CleaningUp -> Succeeded", func() {
 		ns := createTestNamespace("run-happy")
 		policy := newTestPolicy(ns, "payments-db", "0 3 * * *")
 		policy.Spec.Verify.Enabled = new(true)
@@ -256,9 +278,9 @@ var _ = Describe("RecoveryRun Controller", func() {
 				Name:      jobName + "-pod",
 				Namespace: ns,
 				Labels: map[string]string{
-					jobNameLabel:    jobName,
-					naming.LabelRun: run.Name,
-					cnpg.LabelRole:  verifyContainerName,
+					jobNameLabel:     jobName,
+					naming.LabelRun:  run.Name,
+					naming.LabelRole: verifyContainerName,
 				},
 			},
 			Spec: corev1.PodSpec{
@@ -295,13 +317,13 @@ var _ = Describe("RecoveryRun Controller", func() {
 
 		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
 		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
-		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
 		Expect(run.Status.Drill.Passed).To(BeTrue())
 		Expect(run.Status.Drill.AmcheckPassed).To(Equal(new(true)))
 		Expect(run.Status.Drill.AssertionsPassed).To(Equal(new(true)))
 		Expect(run.Status.Drill.Message).To(Equal("All checks passed"))
 
-		By("reconciling CleaningUp -> deletes Cluster and Job, reaches DrillOnlySucceeded, and removes finalizer")
+		By("reconciling CleaningUp -> deletes Cluster and Job, reaches Succeeded, and removes finalizer")
 		// Pass 1 issues Delete on Job and Cluster.
 		_, err = reconciler.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
@@ -312,7 +334,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
-		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
 		Expect(run.Status.CompletedAt).NotTo(BeNil())
 		Expect(controllerutil.ContainsFinalizer(run, naming.FinalizerName)).To(BeFalse())
 
@@ -379,7 +401,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(run2.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseQueued))
 
 		// Once run1 finishes (reaches terminal phase), run2 acquires the slot and transitions to Restoring.
-		run1.Status.Phase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		run1.Status.Phase = v1alpha1.RecoveryRunPhaseSucceeded
 		Expect(k8sClient.Status().Update(ctx, run1)).To(Succeed())
 
 		_, err = reconciler.Reconcile(ctx, req2)
@@ -394,6 +416,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		policy.Spec.Timeouts = v1alpha1.TimeoutsSpec{
 			Queue:    &metav1.Duration{Duration: 2 * time.Hour},
 			Recovery: &metav1.Duration{Duration: 10 * time.Minute},
+			Verify:   &metav1.Duration{Duration: 5 * time.Minute},
 			Total:    &metav1.Duration{Duration: 10 * time.Minute},
 		}
 		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
@@ -649,8 +672,8 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(k8sClient.Get(ctx, reqC1.NamespacedName, runC1)).To(Succeed())
 		Expect(runC1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseQueued))
 
-		// Mark runA1 terminal (DrillOnlySucceeded) -> frees both global slot and "heavy" group.
-		runA1.Status.Phase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		// Mark runA1 terminal (Succeeded) -> frees both global slot and "heavy" group.
+		runA1.Status.Phase = v1alpha1.RecoveryRunPhaseSucceeded
 		Expect(k8sClient.Status().Update(ctx, runA1)).To(Succeed())
 
 		// runC1 still waits behind runA2 in FIFO order now that "heavy" is free.
@@ -688,7 +711,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(k8sClient.Create(ctx, run)).To(Succeed())
 
 		run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
-		run.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		run.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseSucceeded
 		run.Status.ClusterName = naming.ClusterName(policy.Name, run.Name)
 		run.Status.PhaseStartedAt = &metav1.Time{Time: now}
 		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
@@ -708,7 +731,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 			return testutil.ToFloat64(metrics.RunsTotal.WithLabelValues(
 				policy.Name,
 				ns,
-				string(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded),
+				string(v1alpha1.RecoveryRunPhaseSucceeded),
 				"succeeded",
 			))
 		}
@@ -734,7 +757,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(counter()).To(Equal(1.0))
 
 		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
-		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
 		Expect(controllerutil.ContainsFinalizer(run, naming.FinalizerName)).To(BeTrue())
 
 		By("Pass 3: terminal branch removes finalizer via Patch without double-counting RunsTotal")
@@ -864,7 +887,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 				Containers: []corev1.Container{
 					{
 						Name:  fullRecoveryJobRole,
-						Image: "ghcr.io/cloudnative-pg/postgresql:16",
+						Image: testPostgresImage,
 					},
 				},
 			},
@@ -923,9 +946,9 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(run.Status.RecoveryPointTime.UTC()).To(Equal(expectedRPT))
 		Expect(run.Status.Drill).NotTo(BeNil())
 		Expect(run.Status.Drill.RPOSeconds).NotTo(BeNil())
-		Expect(*run.Status.Drill.RPOSeconds).To(Equal(int64(660)))
+		Expect(*run.Status.Drill.RPOSeconds).To(Equal(int64(540)))
 		Expect(run.Status.Drill.Passed).To(BeFalse())
-		Expect(run.Status.Drill.Message).To(ContainSubstring("RPO 660s exceeded threshold 5m0s"))
+		Expect(run.Status.Drill.Message).To(ContainSubstring("RPO 540s exceeded threshold 5m0s"))
 	})
 
 	It("skips Pending full-recovery pods and falls back to primary pod logs at PhaseHealthy", func() {
@@ -974,7 +997,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 				Containers: []corev1.Container{
 					{
 						Name:  fullRecoveryJobRole,
-						Image: "ghcr.io/cloudnative-pg/postgresql:16",
+						Image: testPostgresImage,
 					},
 				},
 			},
@@ -1026,12 +1049,12 @@ var _ = Describe("RecoveryRun Controller", func() {
 		expectedRPT := time.Date(2026, 6, 1, 2, 58, 0, 0, time.UTC)
 		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
 		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
-		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
 		Expect(run.Status.RecoveryPointTime).NotTo(BeNil())
 		Expect(run.Status.RecoveryPointTime.UTC()).To(Equal(expectedRPT))
 		Expect(run.Status.Drill).NotTo(BeNil())
 		Expect(run.Status.Drill.RPOSeconds).NotTo(BeNil())
-		Expect(*run.Status.Drill.RPOSeconds).To(Equal(int64(180)))
+		Expect(*run.Status.Drill.RPOSeconds).To(Equal(int64(60)))
 		Expect(run.Status.Drill.Passed).To(BeTrue())
 	})
 
@@ -1044,13 +1067,39 @@ var _ = Describe("RecoveryRun Controller", func() {
 			predCluster = "cluster-a"
 		)
 
-		activePod := &corev1.Pod{
+		basePod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "cluster-a-1-full-recovery-abcde",
 				Namespace: predNS,
 				Labels: map[string]string{
 					cnpgClusterLabel: predCluster,
 					cnpgJobRoleLabel: fullRecoveryJobRole,
+				},
+			},
+		}
+		pendingPod := basePod.DeepCopy()
+		pendingPod.Status.Phase = corev1.PodPending
+		runningPod := basePod.DeepCopy()
+		runningPod.Status.Phase = corev1.PodRunning
+		runningPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: fullRecoveryJobRole,
+				State: corev1.ContainerState{
+					Running: &corev1.ContainerStateRunning{StartedAt: now},
+				},
+			},
+		}
+		succeededPod := basePod.DeepCopy()
+		succeededPod.Status.Phase = corev1.PodSucceeded
+		failedPod := basePod.DeepCopy()
+		failedPod.Status.Phase = corev1.PodFailed
+		containerTerminatedPod := basePod.DeepCopy()
+		containerTerminatedPod.Status.Phase = corev1.PodRunning
+		containerTerminatedPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: fullRecoveryJobRole,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{ExitCode: 0},
 				},
 			},
 		}
@@ -1062,6 +1111,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 					cnpgClusterLabel: predCluster,
 				},
 			},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
 		}
 		otherRolePod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1072,21 +1122,36 @@ var _ = Describe("RecoveryRun Controller", func() {
 					cnpgJobRoleLabel: "initdb",
 				},
 			},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
 		}
-		deletingPod := activePod.DeepCopy()
+		deletingPod := succeededPod.DeepCopy()
 		deletingPod.DeletionTimestamp = &now
 
-		Expect(pred.Create(event.CreateEvent{Object: activePod})).To(BeTrue())
-		Expect(pred.Update(event.UpdateEvent{ObjectOld: activePod, ObjectNew: activePod})).To(BeTrue())
-		Expect(pred.Delete(event.DeleteEvent{Object: activePod})).To(BeFalse())
-		Expect(pred.Generic(event.GenericEvent{Object: activePod})).To(BeFalse())
+		// Non-terminated full-recovery pods (Pending / Running) are ignored.
+		Expect(pred.Create(event.CreateEvent{Object: basePod})).To(BeFalse())
+		Expect(pred.Create(event.CreateEvent{Object: pendingPod})).To(BeFalse())
+		Expect(pred.Update(event.UpdateEvent{ObjectOld: pendingPod, ObjectNew: runningPod})).To(BeFalse())
+		Expect(pred.Create(event.CreateEvent{Object: runningPod})).To(BeFalse())
+		Expect(pred.Update(event.UpdateEvent{ObjectOld: runningPod, ObjectNew: runningPod})).To(BeFalse())
+
+		// Terminated full-recovery pods (Succeeded / Failed / terminated container) pass Create and transition Update.
+		Expect(pred.Create(event.CreateEvent{Object: succeededPod})).To(BeTrue())
+		Expect(pred.Update(event.UpdateEvent{ObjectOld: runningPod, ObjectNew: succeededPod})).To(BeTrue())
+		Expect(pred.Update(event.UpdateEvent{ObjectOld: succeededPod, ObjectNew: succeededPod})).To(BeFalse())
+		Expect(pred.Create(event.CreateEvent{Object: failedPod})).To(BeTrue())
+		Expect(pred.Update(event.UpdateEvent{ObjectOld: runningPod, ObjectNew: failedPod})).To(BeTrue())
+		Expect(pred.Create(event.CreateEvent{Object: containerTerminatedPod})).To(BeTrue())
+		Expect(pred.Update(event.UpdateEvent{ObjectOld: runningPod, ObjectNew: containerTerminatedPod})).To(BeTrue())
+
+		Expect(pred.Delete(event.DeleteEvent{Object: succeededPod})).To(BeFalse())
+		Expect(pred.Generic(event.GenericEvent{Object: succeededPod})).To(BeFalse())
 
 		Expect(pred.Create(event.CreateEvent{Object: unrelatedPod})).To(BeFalse())
 		Expect(pred.Update(event.UpdateEvent{ObjectOld: unrelatedPod, ObjectNew: unrelatedPod})).To(BeFalse())
 		Expect(pred.Create(event.CreateEvent{Object: otherRolePod})).To(BeFalse())
 		Expect(pred.Update(event.UpdateEvent{ObjectOld: otherRolePod, ObjectNew: otherRolePod})).To(BeFalse())
 		Expect(pred.Create(event.CreateEvent{Object: deletingPod})).To(BeFalse())
-		Expect(pred.Update(event.UpdateEvent{ObjectOld: activePod, ObjectNew: deletingPod})).To(BeFalse())
+		Expect(pred.Update(event.UpdateEvent{ObjectOld: succeededPod, ObjectNew: deletingPod})).To(BeFalse())
 
 		By("mapping full-recovery pods only to matching Restoring runs without recoveryPointTime")
 		ns := createTestNamespace("run-pod-watch")
@@ -1157,6 +1222,14 @@ var _ = Describe("RecoveryRun Controller", func() {
 
 		restoringRun.Status.RecoveryPointTime = &now
 		Expect(k8sClient.Status().Update(ctx, restoringRun)).To(Succeed())
+		Expect(reconciler.mapFullRecoveryPodToRun(ctx, podForRestoring)).To(BeEmpty())
+
+		quietRun := makeRun("run-quiet-rpo-read", v1alpha1.RecoveryRunPhaseRestoring, "mint-watch-11111111", nil)
+		Expect(reconciler.mapFullRecoveryPodToRun(ctx, podForRestoring)).To(Equal([]reconcile.Request{
+			{NamespacedName: types.NamespacedName{Namespace: ns, Name: quietRun.Name}},
+		}))
+		setRPOLogReadCondition(quietRun, false)
+		Expect(k8sClient.Status().Update(ctx, quietRun)).To(Succeed())
 		Expect(reconciler.mapFullRecoveryPodToRun(ctx, podForRestoring)).To(BeEmpty())
 	})
 
@@ -1288,9 +1361,9 @@ var _ = Describe("RecoveryRun Controller", func() {
 				Name:      jobName + "-pod",
 				Namespace: ns,
 				Labels: map[string]string{
-					jobNameLabel:    jobName,
-					naming.LabelRun: run.Name,
-					cnpg.LabelRole:  verifyContainerName,
+					jobNameLabel:     jobName,
+					naming.LabelRun:  run.Name,
+					naming.LabelRole: verifyContainerName,
 				},
 			},
 			Spec: corev1.PodSpec{
@@ -1500,7 +1573,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 
 		queuedInNS1 := createRunWithPhase(ns1, "queued-ns1", v1alpha1.RecoveryRunPhaseQueued)
 		restoringInNS1 := createRunWithPhase(ns1, "restoring-ns1", v1alpha1.RecoveryRunPhaseRestoring)
-		terminalInNS1 := createRunWithPhase(ns1, "done-ns1", v1alpha1.RecoveryRunPhaseDrillOnlySucceeded)
+		terminalInNS1 := createRunWithPhase(ns1, "done-ns1", v1alpha1.RecoveryRunPhaseSucceeded)
 		_ = createRunWithPhase(ns2, "queued-ns2", v1alpha1.RecoveryRunPhaseQueued)
 
 		reconciler := &RecoveryRunReconciler{
@@ -1537,9 +1610,9 @@ var _ = Describe("RecoveryRun Controller", func() {
 				Name:      jobName + "-abcde",
 				Namespace: ns,
 				Labels: map[string]string{
-					jobNameLabel:    jobName,
-					naming.LabelRun: runName,
-					cnpg.LabelRole:  "verify",
+					jobNameLabel:     jobName,
+					naming.LabelRun:  runName,
+					naming.LabelRole: "verify",
 				},
 			},
 			Spec: corev1.PodSpec{
@@ -1570,7 +1643,8 @@ var _ = Describe("RecoveryRun Controller", func() {
 			Scheme:    k8sClient.Scheme(),
 		}
 
-		got := reconciler.readVerifyWorkerResult(ctx, ns, jobName, runName, false)
+		got, err := reconciler.readVerifyWorkerResult(ctx, ns, jobName, runName, false)
+		Expect(err).NotTo(HaveOccurred())
 		Expect(got).To(Equal(expectedRes))
 	})
 
@@ -1807,13 +1881,31 @@ var _ = Describe("RecoveryRun Controller", func() {
 			Scheme:     k8sClient.Scheme(),
 		}
 
-		stream, err := reconciler.streamPodLogs(ctx, "default", "sample-pod", "full-recovery")
+		stream, err := reconciler.streamPodLogs(ctx, "default", "sample-pod", fullRecoveryJobRole)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(stream).NotTo(BeNil())
 		data, readErr := io.ReadAll(stream)
 		Expect(readErr).NotTo(HaveOccurred())
 		Expect(string(data)).To(Equal("fake logs"))
 		Expect(stream.Close()).To(Succeed())
+
+		var logOpts *corev1.PodLogOptions
+		for _, act := range fakeClient.Actions() {
+			if act.GetSubresource() != "log" {
+				continue
+			}
+			genAct, ok := act.(k8stesting.GenericAction)
+			Expect(ok).To(BeTrue())
+			opts, ok := genAct.GetValue().(*corev1.PodLogOptions)
+			Expect(ok).To(BeTrue())
+			logOpts = opts
+		}
+		Expect(logOpts).NotTo(BeNil())
+		Expect(logOpts.Container).To(Equal(fullRecoveryJobRole))
+		Expect(logOpts.TailLines).NotTo(BeNil())
+		Expect(*logOpts.TailLines).To(Equal(int64(5000)))
+		Expect(logOpts.LimitBytes).NotTo(BeNil())
+		Expect(*logOpts.LimitBytes).To(Equal(int64(4194304)))
 	})
 
 	It("registers RecoveryRunReconciler and RecoveryPolicyReconciler with a controller-runtime Manager", func() {
@@ -1837,4 +1929,1173 @@ var _ = Describe("RecoveryRun Controller", func() {
 			Scheme: mgr.GetScheme(),
 		}).SetupWithManager(mgr)).To(Succeed())
 	})
+
+	It("fails fast on 422 Invalid and 400 BadRequest Cluster create errors so queued runs proceed immediately", func() {
+		ns := createTestNamespace("run-failfast-cluster")
+		policy := newTestPolicy(ns, "failfast-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		t0 := time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC)
+		makeQueuedRun := func(name string, queuedAt time.Time) *v1alpha1.RecoveryRun {
+			r := &v1alpha1.RecoveryRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       name,
+					Namespace:  ns,
+					Finalizers: []string{naming.FinalizerName},
+				},
+				Spec: v1alpha1.RecoveryRunSpec{
+					PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+				},
+			}
+			Expect(k8sClient.Create(ctx, r)).To(Succeed())
+			r.Status.Phase = v1alpha1.RecoveryRunPhaseQueued
+			r.Status.QueuedAt = &metav1.Time{Time: queuedAt}
+			r.Status.PhaseStartedAt = &metav1.Time{Time: queuedAt}
+			r.Status.ClusterName = naming.ClusterName(policy.Name, r.Name)
+			Expect(k8sClient.Status().Update(ctx, r)).To(Succeed())
+			return r
+		}
+
+		run1 := makeQueuedRun("run-invalid", t0)
+		run2 := makeQueuedRun("run-next", t0.Add(time.Minute))
+		run3 := makeQueuedRun("run-badrequest", t0.Add(2*time.Minute))
+
+		req1 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run1.Name}}
+		req2 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run2.Name}}
+		req3 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run3.Name}}
+
+		errClient := &clusterCreateErrorClient{
+			Client:            k8sClient,
+			targetClusterName: run1.Status.ClusterName,
+			err: apierrors.NewInvalid(
+				schema.GroupKind{Group: "postgresql.cnpg.io", Kind: "Cluster"},
+				run1.Status.ClusterName,
+				field.ErrorList{field.Invalid(field.NewPath("spec", "storage", "size"), "bad", "invalid storage size")},
+			),
+		}
+
+		now := t0.Add(2 * time.Minute)
+		reconciler := &RecoveryRunReconciler{
+			Client:        errClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+
+		By("422 Invalid on run1 transitions Queued -> CleaningUp immediately instead of waiting 12h queueTimeout")
+		_, err := reconciler.Reconcile(ctx, req1)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req1.NamespacedName, run1)).To(Succeed())
+		Expect(run1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run1.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run1.Status.Message).To(ContainSubstring("Quarantine Cluster rejected by API server"))
+
+		By("finishing run1 cleanup to Failed frees the slot for run2")
+		_, err = reconciler.Reconcile(ctx, req1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, req1.NamespacedName, run1)).To(Succeed())
+		Expect(run1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(controllerutil.ContainsFinalizer(run1, naming.FinalizerName)).To(BeFalse())
+
+		_, err = reconciler.Reconcile(ctx, req2)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, req2.NamespacedName, run2)).To(Succeed())
+		Expect(run2.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+
+		// Complete run2 so run3 can acquire the slot and test 400 BadRequest as well.
+		run2.Status.Phase = v1alpha1.RecoveryRunPhaseSucceeded
+		Expect(k8sClient.Status().Update(ctx, run2)).To(Succeed())
+
+		By("400 BadRequest on run3 also fails fast to CleaningUp")
+		errClient.targetClusterName = run3.Status.ClusterName
+		errClient.err = apierrors.NewBadRequest("malformed cluster spec")
+		_, err = reconciler.Reconcile(ctx, req3)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req3.NamespacedName, run3)).To(Succeed())
+		Expect(run3.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run3.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run3.Status.Message).To(ContainSubstring("Quarantine Cluster rejected by API server"))
+	})
+
+	It("preserves existing Cluster CreationTimestamp as RecoveryStartedAt when Cluster Create returns AlreadyExists", func() {
+		ns := createTestNamespace("run-already-exists-rto")
+		policy := newTestPolicy(ns, "rto-exists-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "rto-exists-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		cluster := newMinimalCluster(ns, clusterName, run.Name)
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: clusterName}, cluster)).To(Succeed())
+		Expect(cluster.CreationTimestamp.IsZero()).To(BeFalse())
+
+		t0 := cluster.CreationTimestamp.UTC()
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseQueued
+		run.Status.QueuedAt = &metav1.Time{Time: t0}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: t0}
+		run.Status.ClusterName = clusterName
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		// Advance clock by 25s to simulate a retry after a prior 409 Conflict on Status().Update.
+		now := t0.Add(25 * time.Second)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+		Expect(run.Status.RecoveryStartedAt).NotTo(BeNil())
+		Expect(run.Status.RecoveryStartedAt.UTC()).To(Equal(cluster.CreationTimestamp.UTC()))
+	})
+
+	It("records succeeded metric when CleaningUp completes with legacy DrillOnlySucceeded TerminalPhase", func() {
+		ns := createTestNamespace("run-legacy-cleanup-metric")
+		policy := newTestPolicy(ns, "legacy-metric-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		metrics.RunsTotal.Reset()
+		DeferCleanup(metrics.RunsTotal.Reset)
+
+		now := time.Date(2026, 6, 1, 16, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "legacy-cleanup-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
+		run.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		run.Status.ClusterName = naming.ClusterName(policy.Name, run.Name)
+		run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Name}, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
+		Expect(testutil.ToFloat64(metrics.RunsTotal.WithLabelValues(
+			policy.Name,
+			ns,
+			string(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded),
+			"succeeded",
+		))).To(Equal(1.0))
+	})
+
+	It("clamps RPO to 0 when WAL replay timestamp is past RecoveryStartedAt", func() {
+		ns := createTestNamespace("run-rpo-clamp")
+		policy := newTestPolicy(ns, "rpo-clamp-db", "0 3 * * *")
+		policy.Spec.Verify.Enabled = new(false)
+		policy.Spec.Verify.RPOThreshold = &metav1.Duration{Duration: 5 * time.Minute}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		startTime := time.Date(2026, 6, 1, 3, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "rpo-clamp-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		cluster.Status.Phase = cnpgv1.PhaseHealthy
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+		recoveryPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterName + "-1-full-recovery-clamp",
+				Namespace: ns,
+				Labels: map[string]string{
+					cnpgClusterLabel: clusterName,
+					cnpgJobRoleLabel: fullRecoveryJobRole,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{
+					{
+						Name:  fullRecoveryJobRole,
+						Image: testPostgresImage,
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, recoveryPod)).To(Succeed())
+		recoveryPod.Status.Phase = corev1.PodSucceeded
+		Expect(k8sClient.Status().Update(ctx, recoveryPod)).To(Succeed())
+
+		now := time.Date(2026, 6, 1, 3, 1, 0, 0, time.UTC)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+			PodLogStreamer: func(_ context.Context, _, podName, containerName string) (io.ReadCloser, error) {
+				if podName == recoveryPod.Name && containerName == fullRecoveryJobRole {
+					logLine := `{"record":{"message":"last completed transaction was at log time 2026-06-01 03:00:15.000000+00"}}` + "\n"
+					return io.NopCloser(strings.NewReader(logLine)), nil
+				}
+				return nil, apierrors.NewNotFound(corev1.Resource("pods"), podName)
+			},
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
+		Expect(run.Status.RecoveryPointTime).NotTo(BeNil())
+		Expect(run.Status.RecoveryPointTime.UTC()).To(Equal(time.Date(2026, 6, 1, 3, 0, 15, 0, time.UTC)))
+		Expect(run.Status.Drill).NotTo(BeNil())
+		Expect(run.Status.Drill.RPOSeconds).NotTo(BeNil())
+		Expect(*run.Status.Drill.RPOSeconds).To(Equal(int64(0)))
+		Expect(run.Status.Drill.Passed).To(BeTrue())
+		Expect(meta.IsStatusConditionTrue(run.Status.Conditions, conditionRPOLogRead)).To(BeTrue())
+	})
+
+	It("does not stream Running full-recovery pod logs until container terminates", func() {
+		ns := createTestNamespace("run-running-pod-skip")
+		policy := newTestPolicy(ns, "rpo-running-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		startTime := time.Date(2026, 6, 1, 3, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "rpo-running-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		cluster.Status.Phase = testClusterPhaseSettingUp
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+		recoveryPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterName + "-1-full-recovery-run1",
+				Namespace: ns,
+				Labels: map[string]string{
+					cnpgClusterLabel: clusterName,
+					cnpgJobRoleLabel: fullRecoveryJobRole,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{
+					{
+						Name:  fullRecoveryJobRole,
+						Image: testPostgresImage,
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, recoveryPod)).To(Succeed())
+		recoveryPod.Status.Phase = corev1.PodRunning
+		recoveryPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: fullRecoveryJobRole,
+				State: corev1.ContainerState{
+					Running: &corev1.ContainerStateRunning{
+						StartedAt: metav1.NewTime(startTime),
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, recoveryPod)).To(Succeed())
+
+		now := startTime.Add(30 * time.Second)
+		var streamCalls []string
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+			PodLogStreamer: func(_ context.Context, _, podName, containerName string) (io.ReadCloser, error) {
+				streamCalls = append(streamCalls, podName+"/"+containerName)
+				if podName == recoveryPod.Name && containerName == fullRecoveryJobRole {
+					logLine := `{"record":{"message":"last completed transaction was at log time 2026-06-01 02:59:30.000000+00"}}` + "\n"
+					return io.NopCloser(strings.NewReader(logLine)), nil
+				}
+				return nil, apierrors.NewNotFound(corev1.Resource("pods"), podName)
+			},
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		By("ignoring Running full-recovery pod while container has not terminated")
+		res, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(activePollInterval))
+		Expect(streamCalls).To(BeEmpty())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.RecoveryPointTime).To(BeNil())
+
+		By("streaming once after full-recovery pod transitions to PodSucceeded")
+		recoveryPod.Status.Phase = corev1.PodSucceeded
+		recoveryPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: fullRecoveryJobRole,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{ExitCode: 0},
+				},
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, recoveryPod)).To(Succeed())
+
+		now = now.Add(10 * time.Second)
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(activePollInterval))
+		Expect(streamCalls).To(Equal([]string{recoveryPod.Name + "/" + fullRecoveryJobRole}))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.RecoveryPointTime).NotTo(BeNil())
+		Expect(run.Status.RecoveryPointTime.UTC()).To(Equal(time.Date(2026, 6, 1, 2, 59, 30, 0, time.UTC)))
+	})
+
+	It("fails closed across Restoring -> Verifying when recovery log read errors and rpoThreshold is set", func() {
+		ns := createTestNamespace("run-rpo-log-error")
+		policy := newTestPolicy(ns, "rpo-logerr-db", "0 3 * * *")
+		policy.Spec.Verify.Enabled = new(true)
+		policy.Spec.Verify.RPOThreshold = &metav1.Duration{Duration: time.Hour}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		startTime := time.Date(2026, 6, 1, 3, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "rpo-logerr-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		cluster.Status.Phase = cnpgv1.PhaseHealthy
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+		now := startTime.Add(time.Minute)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			WorkerImage:   testWorkerImage,
+			Clock:         func() time.Time { return now },
+			PodLogStreamer: func(_ context.Context, _, _, _ string) (io.ReadCloser, error) {
+				return nil, errors.New("apiserver stream timeout")
+			},
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		By("recording RPOLogRead=False while still creating verify Job")
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseVerifying))
+		Expect(run.Status.Drill).NotTo(BeNil())
+		Expect(run.Status.Drill.RPOSeconds).To(BeNil())
+		cond := meta.FindStatusCondition(run.Status.Conditions, conditionRPOLogRead)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal("LogReadFailed"))
+
+		jobName := naming.VerifyJobName(clusterName)
+		var job batchv1.Job
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: jobName}, &job)).To(Succeed())
+
+		By("running verify Job to completion and failing drill closed in reconcileVerifying")
+		markVerifyJobSucceeded(ns, jobName, run.Name, &job)
+
+		now = now.Add(20 * time.Second)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run.Status.Drill.AmcheckPassed).To(Equal(new(true)))
+		Expect(run.Status.Drill.AssertionsPassed).To(Equal(new(true)))
+		Expect(run.Status.Drill.Passed).To(BeFalse())
+		const logReadErrMsg = "RPO could not be verified: failed to read PostgreSQL recovery logs"
+		Expect(run.Status.Drill.Message).To(ContainSubstring(logReadErrMsg))
+		Expect(run.Status.Message).To(ContainSubstring(logReadErrMsg))
+	})
+
+	It("enforces verify.requireRPO on quiet DB with and without rpoThreshold while skipping when requireRPO is false", func() {
+		const (
+			quietLogPayload  = `{"record":{"message":"database system is ready to accept connections"}}` + "\n"
+			requireRPOErrMsg = "RPO timestamp required (requireRPO=true), none found in recovery logs"
+			logReadFailedMsg = "RPO could not be verified: failed to read PostgreSQL recovery logs"
+		)
+
+		runScenario := func(suffix string, verifySpec v1alpha1.VerifySpec, streamErr error) *v1alpha1.RecoveryRun {
+			ns := createTestNamespace("run-req-rpo-" + suffix)
+			policy := newTestPolicy(ns, "req-rpo-"+suffix, "0 3 * * *")
+			policy.Spec.Verify = verifySpec
+			Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+			startTime := time.Date(2026, 6, 1, 3, 0, 0, 0, time.UTC)
+			run := &v1alpha1.RecoveryRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "req-rpo-run-" + suffix,
+					Namespace:  ns,
+					Finalizers: []string{naming.FinalizerName},
+				},
+				Spec: v1alpha1.RecoveryRunSpec{
+					PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+				},
+			}
+			Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+			clusterName := naming.ClusterName(policy.Name, run.Name)
+			run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+			run.Status.ClusterName = clusterName
+			run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+			run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+			Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+			cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			cluster.Status.Phase = cnpgv1.PhaseHealthy
+			Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+			now := startTime.Add(time.Minute)
+			reconciler := &RecoveryRunReconciler{
+				Client:        k8sClient,
+				APIReader:     k8sClient,
+				Scheme:        k8sClient.Scheme(),
+				MaxConcurrent: 1,
+				WorkerImage:   testWorkerImage,
+				Clock:         func() time.Time { return now },
+				PodLogStreamer: func(_ context.Context, _, _, _ string) (io.ReadCloser, error) {
+					if streamErr != nil {
+						return nil, streamErr
+					}
+					return io.NopCloser(strings.NewReader(quietLogPayload)), nil
+				},
+			}
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+			_, err = reconciler.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+
+			if verifySpec.IsEnabled() {
+				Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseVerifying))
+				jobName := naming.VerifyJobName(clusterName)
+				var job batchv1.Job
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: jobName}, &job)).To(Succeed())
+
+				markVerifyJobSucceeded(ns, jobName, run.Name, &job)
+
+				now = now.Add(15 * time.Second)
+				_, err = reconciler.Reconcile(ctx, req)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+			}
+
+			return run
+		}
+
+		By("skipping RPO check on quiet DB when requireRPO=false")
+		runSkip := runScenario("skip", v1alpha1.VerifySpec{
+			Enabled:      new(false),
+			RPOThreshold: &metav1.Duration{Duration: 5 * time.Minute},
+			RequireRPO:   false,
+		}, nil)
+		Expect(runSkip.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(runSkip.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
+		Expect(runSkip.Status.Drill.Passed).To(BeTrue())
+		Expect(runSkip.Status.Drill.RPOSeconds).To(BeNil())
+		Expect(meta.IsStatusConditionTrue(runSkip.Status.Conditions, conditionRPOLogRead)).To(BeTrue())
+
+		By("failing on quiet DB when requireRPO=true even without rpoThreshold (verify enabled)")
+		runReqNoThresh := runScenario("nothresh", v1alpha1.VerifySpec{
+			Enabled:    new(true),
+			RequireRPO: true,
+		}, nil)
+		Expect(runReqNoThresh.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(runReqNoThresh.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(runReqNoThresh.Status.Drill.Passed).To(BeFalse())
+		Expect(runReqNoThresh.Status.Drill.Message).To(ContainSubstring(requireRPOErrMsg))
+		Expect(meta.IsStatusConditionTrue(runReqNoThresh.Status.Conditions, conditionRPOLogRead)).To(BeTrue())
+
+		By("failing on quiet DB when requireRPO=true with rpoThreshold (verify disabled)")
+		runReqWithThresh := runScenario("withthresh", v1alpha1.VerifySpec{
+			Enabled:      new(false),
+			RPOThreshold: &metav1.Duration{Duration: 5 * time.Minute},
+			RequireRPO:   true,
+		}, nil)
+		Expect(runReqWithThresh.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(runReqWithThresh.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(runReqWithThresh.Status.Drill.Passed).To(BeFalse())
+		Expect(runReqWithThresh.Status.Drill.Message).To(ContainSubstring(requireRPOErrMsg))
+
+		By("failing closed with log-read error when requireRPO=true and verify.enabled=false")
+		runLogErr := runScenario("logerr", v1alpha1.VerifySpec{
+			Enabled:    new(false),
+			RequireRPO: true,
+		}, errors.New("stream read error"))
+		Expect(runLogErr.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(runLogErr.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(runLogErr.Status.Drill.Passed).To(BeFalse())
+		Expect(runLogErr.Status.Drill.Message).To(ContainSubstring(logReadFailedMsg))
+		Expect(meta.IsStatusConditionFalse(runLogErr.Status.Conditions, conditionRPOLogRead)).To(BeTrue())
+	})
+
+	It("does not let a clean primary pod log mask a failed terminated full-recovery pod log read", func() {
+		ns := createTestNamespace("run-rpo-full-err")
+		policy := newTestPolicy(ns, "rpo-full-err-db", "0 3 * * *")
+		policy.Spec.Verify.Enabled = new(false)
+		policy.Spec.Verify.RPOThreshold = &metav1.Duration{Duration: time.Hour}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		startTime := time.Date(2026, 6, 1, 3, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "rpo-full-err-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		cluster.Status.Phase = cnpgv1.PhaseHealthy
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+		recoveryPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterName + "-1-full-recovery-err1",
+				Namespace: ns,
+				Labels: map[string]string{
+					cnpgClusterLabel: clusterName,
+					cnpgJobRoleLabel: fullRecoveryJobRole,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{
+					{
+						Name:  fullRecoveryJobRole,
+						Image: testPostgresImage,
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, recoveryPod)).To(Succeed())
+		recoveryPod.Status.Phase = corev1.PodSucceeded
+		Expect(k8sClient.Status().Update(ctx, recoveryPod)).To(Succeed())
+
+		primaryPodName := naming.PrimaryPodName(clusterName)
+		var streamCalls []string
+		now := startTime.Add(time.Minute)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+			PodLogStreamer: func(_ context.Context, _, podName, containerName string) (io.ReadCloser, error) {
+				streamCalls = append(streamCalls, podName+"/"+containerName)
+				if podName == primaryPodName && containerName == postgresContainer {
+					return io.NopCloser(strings.NewReader(`{"record":{"message":"database system is ready to accept connections"}}` + "\n")), nil
+				}
+				if podName == recoveryPod.Name && containerName == fullRecoveryJobRole {
+					return nil, errors.New("full-recovery log stream failed")
+				}
+				return nil, apierrors.NewNotFound(corev1.Resource("pods"), podName)
+			},
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(streamCalls).To(ContainElement(primaryPodName + "/" + postgresContainer))
+		Expect(streamCalls).To(ContainElement(recoveryPod.Name + "/" + fullRecoveryJobRole))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run.Status.Drill).NotTo(BeNil())
+		Expect(run.Status.Drill.RPOSeconds).To(BeNil())
+		Expect(run.Status.Drill.Passed).To(BeFalse())
+		Expect(run.Status.Drill.Message).To(ContainSubstring("RPO could not be verified: failed to read PostgreSQL recovery logs"))
+		cond := meta.FindStatusCondition(run.Status.Conditions, conditionRPOLogRead)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal("LogReadFailed"))
+	})
+
+	It("fails closed when verify Job completes with missing verify pod or empty termination message", func() {
+		const missingTermMsg = "Verification worker exited without valid JSON termination result"
+
+		runScenario := func(suffix string, createPod bool) {
+			ns := createTestNamespace("run-verify-nojson-" + suffix)
+			policy := newTestPolicy(ns, "verify-nojson-"+suffix, "0 3 * * *")
+			policy.Spec.Verify.Enabled = new(true)
+			Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+			startTime := time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC)
+			run := &v1alpha1.RecoveryRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "verify-nojson-run-" + suffix,
+					Namespace:  ns,
+					Finalizers: []string{naming.FinalizerName},
+				},
+				Spec: v1alpha1.RecoveryRunSpec{
+					PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+				},
+			}
+			Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+			clusterName := naming.ClusterName(policy.Name, run.Name)
+			jobName := naming.VerifyJobName(clusterName)
+			run.Status.Phase = v1alpha1.RecoveryRunPhaseVerifying
+			run.Status.ClusterName = clusterName
+			run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+			run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+			run.Status.Drill = &v1alpha1.DrillStatus{
+				RTOSeconds: new(int64(10)),
+			}
+			Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+			job := newMinimalJob(ns, jobName, run.Name)
+			Expect(k8sClient.Create(ctx, job)).To(Succeed())
+			job.Status.Succeeded = 1
+			Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+
+			if createPod {
+				verifyPod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      jobName + "-pod",
+						Namespace: ns,
+						Labels: map[string]string{
+							jobNameLabel:     jobName,
+							naming.LabelRun:  run.Name,
+							naming.LabelRole: verifyContainerName,
+						},
+					},
+					Spec: corev1.PodSpec{
+						RestartPolicy: corev1.RestartPolicyNever,
+						Containers: []corev1.Container{
+							{Name: verifyContainerName, Image: testWorkerImage},
+						},
+					},
+				}
+				Expect(k8sClient.Create(ctx, verifyPod)).To(Succeed())
+				verifyPod.Status.Phase = corev1.PodSucceeded
+				verifyPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+					{
+						Name: verifyContainerName,
+						State: corev1.ContainerState{
+							Terminated: &corev1.ContainerStateTerminated{
+								ExitCode: 0,
+								Message:  "",
+							},
+						},
+					},
+				}
+				Expect(k8sClient.Status().Update(ctx, verifyPod)).To(Succeed())
+			}
+
+			now := startTime.Add(30 * time.Second)
+			reconciler := &RecoveryRunReconciler{
+				Client:        k8sClient,
+				APIReader:     k8sClient,
+				Scheme:        k8sClient.Scheme(),
+				MaxConcurrent: 1,
+				Clock:         func() time.Time { return now },
+			}
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+			_, err := reconciler.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+			Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+			Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+			Expect(run.Status.Drill).NotTo(BeNil())
+			Expect(run.Status.Drill.Passed).To(BeFalse())
+			Expect(run.Status.Drill.AmcheckPassed).To(Equal(new(false)))
+			Expect(run.Status.Drill.AssertionsPassed).To(Equal(new(false)))
+			Expect(run.Status.Drill.Message).To(ContainSubstring(missingTermMsg))
+			Expect(run.Status.Message).To(ContainSubstring(missingTermMsg))
+		}
+
+		By("failing closed when verify pod is missing")
+		runScenario("missing", false)
+
+		By("failing closed when verify pod has empty termination message")
+		runScenario("empty", true)
+	})
+
+	It("fails closed when verify Job completes with invalid non-JSON termination message", func() {
+		ns := createTestNamespace("run-verify-badjson")
+		policy := newTestPolicy(ns, "verify-badjson-db", "0 3 * * *")
+		policy.Spec.Verify.Enabled = new(true)
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		startTime := time.Date(2026, 6, 1, 15, 30, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "verify-badjson-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		jobName := naming.VerifyJobName(clusterName)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseVerifying
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+		run.Status.Drill = &v1alpha1.DrillStatus{
+			RTOSeconds: new(int64(10)),
+		}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		job := newMinimalJob(ns, jobName, run.Name)
+		Expect(k8sClient.Create(ctx, job)).To(Succeed())
+		job.Status.Succeeded = 1
+		Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+
+		verifyPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      jobName + "-pod",
+				Namespace: ns,
+				Labels: map[string]string{
+					jobNameLabel:     jobName,
+					naming.LabelRun:  run.Name,
+					naming.LabelRole: verifyContainerName,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{
+					{Name: verifyContainerName, Image: testWorkerImage},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, verifyPod)).To(Succeed())
+		verifyPod.Status.Phase = corev1.PodSucceeded
+		verifyPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: verifyContainerName,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 0,
+						Message:  "{not-valid-json",
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, verifyPod)).To(Succeed())
+
+		now := startTime.Add(30 * time.Second)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		const badJSONMsg = "Verification worker wrote invalid JSON termination result"
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run.Status.Drill).NotTo(BeNil())
+		Expect(run.Status.Drill.Passed).To(BeFalse())
+		Expect(run.Status.Drill.AmcheckPassed).To(Equal(new(false)))
+		Expect(run.Status.Drill.AssertionsPassed).To(Equal(new(false)))
+		Expect(run.Status.Drill.Message).To(ContainSubstring(badJSONMsg))
+		Expect(run.Status.Message).To(ContainSubstring(badJSONMsg))
+	})
+
+	It("preserves early RPOLogRead=False across full-recovery pod deletion before PhaseHealthy", func() {
+		ns := createTestNamespace("run-early-rpo-fail")
+		policy := newTestPolicy(ns, "rpo-early-fail-db", "0 3 * * *")
+		policy.Spec.Verify.Enabled = new(false)
+		policy.Spec.Verify.RPOThreshold = &metav1.Duration{Duration: 5 * time.Minute}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		startTime := time.Date(2026, 6, 1, 16, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "rpo-early-fail-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		cluster.Status.Phase = testClusterPhaseSettingUp
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+		recoveryPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterName + "-1-full-recovery-errgc",
+				Namespace: ns,
+				Labels: map[string]string{
+					cnpgClusterLabel: clusterName,
+					cnpgJobRoleLabel: fullRecoveryJobRole,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{
+					{
+						Name:  fullRecoveryJobRole,
+						Image: testPostgresImage,
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, recoveryPod)).To(Succeed())
+		recoveryPod.Status.Phase = corev1.PodSucceeded
+		Expect(k8sClient.Status().Update(ctx, recoveryPod)).To(Succeed())
+
+		primaryPodName := naming.PrimaryPodName(clusterName)
+		var streamCalls []string
+		now := startTime.Add(30 * time.Second)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+			PodLogStreamer: func(_ context.Context, _, podName, containerName string) (io.ReadCloser, error) {
+				streamCalls = append(streamCalls, podName+"/"+containerName)
+				if podName == recoveryPod.Name && containerName == fullRecoveryJobRole {
+					return nil, errors.New("full-recovery stream error")
+				}
+				if podName == primaryPodName && containerName == postgresContainer {
+					return io.NopCloser(strings.NewReader(`{"record":{"message":"database system is ready to accept connections"}}` + "\n")), nil
+				}
+				return nil, apierrors.NewNotFound(corev1.Resource("pods"), podName)
+			},
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		By("persisting RPOLogRead=False when full-recovery log streaming fails while Restoring")
+		res, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(activePollInterval))
+		Expect(streamCalls).To(Equal([]string{recoveryPod.Name + "/" + fullRecoveryJobRole}))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+		cond := meta.FindStatusCondition(run.Status.Conditions, conditionRPOLogRead)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal("LogReadFailed"))
+		rvAfterFirst := run.ResourceVersion
+
+		By("retrying log read without redundant status writes if full-recovery pod still fails")
+		now = now.Add(10 * time.Second)
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(activePollInterval))
+		Expect(streamCalls).To(HaveLen(2))
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.ResourceVersion).To(Equal(rvAfterFirst))
+
+		By("deleting full-recovery pod before PhaseHealthy and verifying clean primary logs do not mask the failure")
+		Expect(k8sClient.Delete(ctx, recoveryPod)).To(Succeed())
+		cluster.Status.Phase = cnpgv1.PhaseHealthy
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+		now = now.Add(20 * time.Second)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(streamCalls).To(ContainElement(primaryPodName + "/" + postgresContainer))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run.Status.Drill).NotTo(BeNil())
+		Expect(run.Status.Drill.Passed).To(BeFalse())
+		Expect(run.Status.Drill.RPOSeconds).To(BeNil())
+		Expect(run.Status.Drill.Message).To(ContainSubstring("RPO could not be verified: failed to read PostgreSQL recovery logs"))
+		cond = meta.FindStatusCondition(run.Status.Conditions, conditionRPOLogRead)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("persists RPOLogRead=True on quiet DB during Restoring and skips redundant log streaming", func() {
+		ns := createTestNamespace("run-early-rpo-quiet")
+		policy := newTestPolicy(ns, "rpo-early-quiet-db", "0 3 * * *")
+		policy.Spec.Verify.Enabled = new(false)
+		policy.Spec.Verify.RequireRPO = false
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		startTime := time.Date(2026, 6, 1, 17, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "rpo-early-quiet-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		cluster.Status.Phase = testClusterPhaseSettingUp
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+		recoveryPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterName + "-1-full-recovery-quiet",
+				Namespace: ns,
+				Labels: map[string]string{
+					cnpgClusterLabel: clusterName,
+					cnpgJobRoleLabel: fullRecoveryJobRole,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{
+					{
+						Name:  fullRecoveryJobRole,
+						Image: testPostgresImage,
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, recoveryPod)).To(Succeed())
+		recoveryPod.Status.Phase = corev1.PodSucceeded
+		Expect(k8sClient.Status().Update(ctx, recoveryPod)).To(Succeed())
+
+		var streamCalls []string
+		now := startTime.Add(30 * time.Second)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+			PodLogStreamer: func(_ context.Context, _, podName, containerName string) (io.ReadCloser, error) {
+				streamCalls = append(streamCalls, podName+"/"+containerName)
+				if podName == recoveryPod.Name && containerName == fullRecoveryJobRole {
+					return io.NopCloser(strings.NewReader(`{"record":{"message":"database system is ready to accept connections"}}` + "\n")), nil
+				}
+				return nil, apierrors.NewNotFound(corev1.Resource("pods"), podName)
+			},
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		By("persisting RPOLogRead=True on clean quiet full-recovery log read while Restoring")
+		res, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(activePollInterval))
+		Expect(streamCalls).To(Equal([]string{recoveryPod.Name + "/" + fullRecoveryJobRole}))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+		Expect(run.Status.RecoveryPointTime).To(BeNil())
+		Expect(meta.IsStatusConditionTrue(run.Status.Conditions, conditionRPOLogRead)).To(BeTrue())
+		rvAfterFirst := run.ResourceVersion
+
+		By("performing 0 additional PodLogStreamer calls on subsequent Restoring Reconcile")
+		now = now.Add(10 * time.Second)
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(activePollInterval))
+		Expect(streamCalls).To(HaveLen(1))
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.ResourceVersion).To(Equal(rvAfterFirst))
+
+		By("succeeding at PhaseHealthy even after full-recovery pod is deleted and primary pod is absent")
+		Expect(k8sClient.Delete(ctx, recoveryPod)).To(Succeed())
+		cluster.Status.Phase = cnpgv1.PhaseHealthy
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+		now = now.Add(20 * time.Second)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
+		Expect(run.Status.Drill).NotTo(BeNil())
+		Expect(run.Status.Drill.Passed).To(BeTrue())
+		Expect(meta.IsStatusConditionTrue(run.Status.Conditions, conditionRPOLogRead)).To(BeTrue())
+	})
 })
+
+func markVerifyJobSucceeded(ns, jobName, runName string, job *batchv1.Job) {
+	GinkgoHelper()
+	workerPayload, err := json.Marshal(worker.Result{
+		Passed:           true,
+		AmcheckPassed:    true,
+		AssertionsPassed: true,
+		Message:          "All checks passed",
+	})
+	Expect(err).NotTo(HaveOccurred())
+
+	verifyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      jobName + "-pod",
+			Namespace: ns,
+			Labels: map[string]string{
+				jobNameLabel:     jobName,
+				naming.LabelRun:  runName,
+				naming.LabelRole: verifyContainerName,
+			},
+		},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers: []corev1.Container{
+				{Name: verifyContainerName, Image: testWorkerImage},
+			},
+		},
+	}
+	Expect(k8sClient.Create(ctx, verifyPod)).To(Succeed())
+	verifyPod.Status.Phase = corev1.PodSucceeded
+	verifyPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{
+			Name: verifyContainerName,
+			State: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 0,
+					Message:  string(workerPayload),
+				},
+			},
+		},
+	}
+	Expect(k8sClient.Status().Update(ctx, verifyPod)).To(Succeed())
+
+	job.Status.Succeeded = 1
+	Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+}

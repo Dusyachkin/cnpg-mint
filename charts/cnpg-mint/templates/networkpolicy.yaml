@@ -62,15 +62,8 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    {{- with .Values.quarantineNetworkPolicies.kubeApiServer.cidrs }}
-    - to:
-        {{- range . }}
-        - ipBlock:
-            cidr: {{ . | quote }}
-        {{- end }}
-      ports:
-        - protocol: TCP
-          port: {{ $.Values.quarantineNetworkPolicies.kubeApiServer.port }}
+    {{- with (include "cnpg-mint.kubeApiServerEgressRule" .) }}
+    {{- . | nindent 4 }}
     {{- end }}
     {{- if or .Values.quarantineNetworkPolicies.objectStore.cidrs .Values.quarantineNetworkPolicies.objectStore.peers }}
     - to:
@@ -128,6 +121,23 @@ spec:
           port: 5432
 ---
 # Allow egress (and optional metrics ingress) for the cnpg-mint controller-manager.
+{{- $metricsIngress := .Values.quarantineNetworkPolicies.metricsIngress -}}
+{{- $legacyMetricsSel := .Values.quarantineNetworkPolicies.metricsIngressNamespaceSelector -}}
+{{- $metricsIngressEnabled := and .Values.metrics.enabled (or (and $metricsIngress $metricsIngress.enabled) (not (empty $legacyMetricsSel))) -}}
+{{- $metricsIngressSel := dict -}}
+{{- if and $metricsIngress (not (empty $metricsIngress.namespaceSelector)) -}}
+{{- $metricsIngressSel = $metricsIngress.namespaceSelector -}}
+{{- else if not (empty $legacyMetricsSel) -}}
+{{- $metricsIngressSel = $legacyMetricsSel -}}
+{{- end -}}
+{{- $normalizedMetricsIngressSel := omit $metricsIngressSel "matchLabels" -}}
+{{- if not (empty $metricsIngressSel.matchLabels) -}}
+{{- $quotedLabels := dict -}}
+{{- range $k, $v := $metricsIngressSel.matchLabels -}}
+{{- $_ := set $quotedLabels $k ($v | toString) -}}
+{{- end -}}
+{{- $normalizedMetricsIngressSel = merge (dict "matchLabels" $quotedLabels) $normalizedMetricsIngressSel -}}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -142,14 +152,18 @@ spec:
       {{- include "cnpg-mint.selectorLabels" . | nindent 6 }}
   policyTypes:
     - Egress
-    {{- if and .Values.metrics.enabled .Values.quarantineNetworkPolicies.metricsIngressNamespaceSelector }}
+    {{- if $metricsIngressEnabled }}
     - Ingress
     {{- end }}
-  {{- if and .Values.metrics.enabled .Values.quarantineNetworkPolicies.metricsIngressNamespaceSelector }}
+  {{- if $metricsIngressEnabled }}
   ingress:
     - from:
+        {{- if empty $normalizedMetricsIngressSel }}
+        - namespaceSelector: {}
+        {{- else }}
         - namespaceSelector:
-            {{- toYaml .Values.quarantineNetworkPolicies.metricsIngressNamespaceSelector | nindent 12 }}
+            {{- toYaml $normalizedMetricsIngressSel | nindent 12 }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ include "cnpg-mint.metricsPort" . }}
@@ -167,14 +181,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    {{- with .Values.quarantineNetworkPolicies.kubeApiServer.cidrs }}
-    - to:
-        {{- range . }}
-        - ipBlock:
-            cidr: {{ . | quote }}
-        {{- end }}
-      ports:
-        - protocol: TCP
-          port: {{ $.Values.quarantineNetworkPolicies.kubeApiServer.port }}
+    {{- with (include "cnpg-mint.kubeApiServerEgressRule" .) }}
+    {{- . | nindent 4 }}
     {{- end }}
 {{- end }}

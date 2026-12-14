@@ -42,11 +42,16 @@ helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
 Helm installs manifests from `crds/` only on initial `helm install` and **does not** upgrade or patch existing CustomResourceDefinitions during `helm upgrade`. Before running `helm upgrade` to a newer `v1alpha1` release, apply the updated CRDs with Server-Side Apply:
 
 ```bash
-helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.1.4 \
+helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.1.5 \
   | kubectl apply --server-side --force-conflicts -f -
 ```
 
 > **Note:** `--force-conflicts` transfers field ownership cleanly if the CRDs were previously installed with client-side `helm install` or `kubectl apply`. If you deploy via ArgoCD, add `ServerSideApply=true` to `spec.syncPolicy.syncOptions` so ArgoCD applies `crds/` updates during sync without hitting the 262 KiB `last-applied-configuration` annotation limit.
+
+### Upgrading from `v0.1.4`
+
+1. **Apply updated CRDs first** (adds `Succeeded` phase, `spec.verify.requireRPO`, and CEL `XValidation` rules). Existing `RecoveryRun` objects in `DrillOnlySucceeded` remain valid and prunable.
+2. **Remove `controller.watchNamespaces`** from custom `values.yaml` if present — `v0.1.5` enforces `1 operator = 1 quarantine namespace` (`.Release.Namespace`).
 
 ### Upgrading from `v0.1.2`
 
@@ -94,7 +99,7 @@ spec:
   sources:
     - repoURL: ghcr.io/dusyachkin/charts
       chart: cnpg-mint
-      targetRevision: 0.1.4 # Pin to the target chart version
+      targetRevision: 0.1.5 # Pin to the target chart version
       helm:
         releaseName: cnpg-mint
         valueFiles:
@@ -144,7 +149,7 @@ spec:
     assertions:
       - name: orders-non-empty
         database: orders
-        query: "SELECT count(*) > 0 FROM orders"
+        query: "SELECT EXISTS (SELECT 1 FROM orders)"
 ```
 
 ## In-Cluster HTTP S3 (`ObjectStore`)
@@ -233,7 +238,6 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 | `controller.leaderElect` | Enable leader election for controller-manager | `true` |
 | `controller.maxConcurrent` | Maximum number of concurrent DR drills | `1` |
 | `controller.reaperInterval` | Interval for orphaned cluster/job cleanup Reaper | `1m` |
-| `controller.watchNamespaces` | Comma-separated namespaces to watch (defaults to release namespace) | `""` |
 | `controller.extraArgs` | Extra CLI arguments passed to `/manager` | `[]` |
 
 ### ServiceAccount & RBAC
@@ -252,7 +256,7 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 |---|---|---|
 | `metrics.enabled` | Expose Prometheus metrics endpoint | `true` |
 | `metrics.secure` | Serve metrics over HTTPS with K8s authn/authz | `true` |
-| `metrics.port` | Metrics port (uses `8443` for HTTPS or `8080` when `secure: false`) | `8443` |
+| `metrics.port` | Optional explicit metrics port override (uses `8443` for HTTPS or `8080` when `secure: false`) | `null` |
 | `metrics.rbac.create` | Create RBAC for metrics authentication/authorization | `true` |
 | `metrics.service.type` | Metrics Kubernetes Service type | `ClusterIP` |
 | `metrics.service.annotations` | Metrics Service annotations | `{}` |
@@ -277,12 +281,13 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 | `quarantineNetworkPolicies.cnpgSystemNamespace` | Namespace where CloudNativePG operator runs | `cnpg-system` |
 | `quarantineNetworkPolicies.dnsNamespace` | Namespace where cluster DNS pods run | `kube-system` |
 | `quarantineNetworkPolicies.dnsPodLabels` | Label selector for DNS pods | `{"k8s-app": "kube-dns"}` |
-| `quarantineNetworkPolicies.kubeApiServer.port` | Kubernetes API server port | `6443` |
+| `quarantineNetworkPolicies.kubeApiServer.ports` | Kubernetes API server ports | `[443, 6443]` |
 | `quarantineNetworkPolicies.kubeApiServer.cidrs` | Post-DNAT Kubernetes API server CIDRs | `[]` |
 | `quarantineNetworkPolicies.objectStore.ports` | Object storage egress ports (PG pods only) | `[443]` |
 | `quarantineNetworkPolicies.objectStore.cidrs` | Read-only object storage CIDRs (PG pods only) | `[]` |
 | `quarantineNetworkPolicies.objectStore.peers` | Read-only object storage `NetworkPolicyPeer` selectors (PG pods only) | `[]` |
-| `quarantineNetworkPolicies.metricsIngressNamespaceSelector` | Namespace selector allowed to scrape manager metrics | `{}` |
+| `quarantineNetworkPolicies.metricsIngress.enabled` | Allow ingress traffic to the manager metrics port | `true` |
+| `quarantineNetworkPolicies.metricsIngress.namespaceSelector` | Namespace selector allowed to scrape manager metrics (`{}` allows all namespaces) | `{}` |
 
 ### Pod Scheduling, Resources & Security
 

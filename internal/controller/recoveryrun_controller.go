@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"io"
 	"time"
-	"unicode/utf8"
 
 	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -113,7 +113,7 @@ func (r *RecoveryRunReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return r.reconcileVerifying(ctx, &run, now)
 	case v1alpha1.RecoveryRunPhaseCleaningUp:
 		return r.reconcileCleaningUp(ctx, &run, now)
-	case v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, v1alpha1.RecoveryRunPhaseFailed:
+	case v1alpha1.RecoveryRunPhaseSucceeded, v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, v1alpha1.RecoveryRunPhaseFailed:
 		return ctrl.Result{}, nil
 	default:
 		return r.transitionToCleaningUp(ctx, &run, v1alpha1.RecoveryRunPhaseFailed,
@@ -225,8 +225,19 @@ func (r *RecoveryRunReconciler) reconcileQueued(
 	if err := ctrl.SetControllerReference(run, cluster, r.Scheme); err != nil {
 		return ctrl.Result{}, err
 	}
+	recoveryStartedAt := now
 	if err := r.Create(ctx, cluster); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
+		switch {
+		case apierrors.IsAlreadyExists(err):
+			var existing cnpgv1.Cluster
+			if getErr := r.reader().Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: clusterName}, &existing); getErr == nil && !existing.CreationTimestamp.IsZero() {
+				recoveryStartedAt = existing.CreationTimestamp.UTC()
+			}
+		case apierrors.IsInvalid(err) || apierrors.IsBadRequest(err):
+			log.Error(err, "Quarantine Cluster rejected by API server", "cluster", clusterName, "run", run.Name)
+			return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed,
+				fmt.Sprintf("Quarantine Cluster rejected by API server (%s)", apierrors.ReasonForError(err)), now)
+		default:
 			log.Error(err, "Failed to create quarantine Cluster", "cluster", clusterName)
 			return ctrl.Result{}, err
 		}
@@ -237,7 +248,7 @@ func (r *RecoveryRunReconciler) reconcileQueued(
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.ClusterName = clusterName
 	run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
-	run.Status.RecoveryStartedAt = &metav1.Time{Time: now}
+	run.Status.RecoveryStartedAt = &metav1.Time{Time: recoveryStartedAt}
 	run.Status.PhaseStartedAt = &metav1.Time{Time: now}
 	run.Status.Message = fmt.Sprintf("Restoring quarantine Cluster %s", clusterName)
 
@@ -297,7 +308,8 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 	}
 
 	rtoSeconds := max(int64(0), int64(now.Sub(recoveryStart).Seconds()))
-	rpoSeconds := r.resolveRPOSeconds(ctx, run, now)
+	rpoSeconds, rpoLogReadFailed := r.resolveRPOSeconds(ctx, run, recoveryStart)
+	setRPOLogReadCondition(run, rpoLogReadFailed)
 
 	run.Status.RecoveryCompletedAt = &metav1.Time{Time: now}
 	run.Status.Drill = &v1alpha1.DrillStatus{
@@ -306,15 +318,15 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 	}
 
 	if !policy.Spec.Verify.IsEnabled() {
-		passed, msg := checkThresholds(policy.Spec.Verify, rtoSeconds, rpoSeconds)
+		passed, msg := checkThresholds(policy.Spec.Verify, rtoSeconds, rpoSeconds, rpoLogReadFailed)
 		if passed {
 			msg = "Recovery succeeded (verification disabled)"
 		}
-		msg = truncateUTF8(msg, maxStatusMsgBytes)
+		msg = naming.TruncateUTF8(msg, maxStatusMsgBytes)
 		run.Status.Drill.Passed = passed
 		run.Status.Drill.Message = msg
 
-		terminalPhase := v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		terminalPhase := v1alpha1.RecoveryRunPhaseSucceeded
 		if !passed {
 			terminalPhase = v1alpha1.RecoveryRunPhaseFailed
 		}
@@ -400,7 +412,10 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 		return ctrl.Result{RequeueAfter: activePollInterval}, nil
 	}
 
-	workerRes := r.readVerifyWorkerResult(ctx, run.Namespace, jobName, run.Name, jobComplete)
+	workerRes, err := r.readVerifyWorkerResult(ctx, run.Namespace, jobName, run.Name, jobComplete)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	if jobFailed {
 		workerRes.Passed = false
 		if workerRes.Message == genericVerifyFailureMsg {
@@ -419,15 +434,16 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 	if run.Status.Drill.RTOSeconds != nil {
 		rtoSec = *run.Status.Drill.RTOSeconds
 	}
-	threshPassed, threshMsg := checkThresholds(policy.Spec.Verify, rtoSec, run.Status.Drill.RPOSeconds)
+	rpoLogReadFailed := meta.IsStatusConditionFalse(run.Status.Conditions, conditionRPOLogRead)
+	threshPassed, threshMsg := checkThresholds(policy.Spec.Verify, rtoSec, run.Status.Drill.RPOSeconds, rpoLogReadFailed)
 
 	overallPassed := workerRes.Passed && threshPassed
-	msg := truncateUTF8(formatVerifyMessage(overallPassed, workerRes, threshPassed, threshMsg), maxStatusMsgBytes)
+	msg := naming.TruncateUTF8(formatVerifyMessage(overallPassed, workerRes, threshPassed, threshMsg), maxStatusMsgBytes)
 
 	run.Status.Drill.Passed = overallPassed
 	run.Status.Drill.Message = msg
 
-	terminalPhase := v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+	terminalPhase := v1alpha1.RecoveryRunPhaseSucceeded
 	if !overallPassed {
 		terminalPhase = v1alpha1.RecoveryRunPhaseFailed
 	}
@@ -490,7 +506,7 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 	}
 
 	resultLabel := "failed"
-	if terminalPhase == v1alpha1.RecoveryRunPhaseDrillOnlySucceeded {
+	if terminalPhase.IsSucceeded() {
 		resultLabel = "succeeded"
 	}
 	metrics.RecordRunResult(run.Spec.PolicyRef.Name, run.Namespace, string(terminalPhase), resultLabel)
@@ -532,7 +548,7 @@ func (r *RecoveryRunReconciler) transitionToCleaningUp(
 	run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
 	run.Status.TerminalPhase = terminalPhase
 	run.Status.PhaseStartedAt = &metav1.Time{Time: now}
-	run.Status.Message = truncateUTF8(message, maxStatusMsgBytes)
+	run.Status.Message = naming.TruncateUTF8(message, maxStatusMsgBytes)
 
 	if err := r.Status().Update(ctx, run); err != nil {
 		if apierrors.IsConflict(err) {
@@ -583,20 +599,6 @@ func phaseStartTime(run *v1alpha1.RecoveryRun) time.Time {
 		return run.Status.PhaseStartedAt.UTC()
 	}
 	return run.CreationTimestamp.UTC()
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	if maxBytes <= 3 {
-		return s[:maxBytes]
-	}
-	limit := maxBytes - 3
-	for limit > 0 && !utf8.RuneStart(s[limit]) {
-		limit--
-	}
-	return s[:limit] + "..."
 }
 
 // SetupWithManager sets up the controller with the Manager.

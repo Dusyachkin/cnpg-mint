@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -17,6 +18,32 @@ import (
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
+
+type countingStatusClient struct {
+	client.Client
+	statusUpdates int
+}
+
+func (c *countingStatusClient) Status() client.SubResourceWriter {
+	return &countingStatusWriter{
+		SubResourceWriter: c.Client.Status(),
+		parent:            c,
+	}
+}
+
+type countingStatusWriter struct {
+	client.SubResourceWriter
+	parent *countingStatusClient
+}
+
+func (w *countingStatusWriter) Update(
+	callCtx context.Context,
+	obj client.Object,
+	opts ...client.SubResourceUpdateOption,
+) error {
+	w.parent.statusUpdates++
+	return w.SubResourceWriter.Update(callCtx, obj, opts...)
+}
 
 func createTestNamespace(prefix string) string {
 	ns := &corev1.Namespace{
@@ -370,5 +397,330 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.RequeueAfter).To(Equal(time.Second))
 		Expect(conflictClient.statusUpdateConflicts).To(Equal(0))
+	})
+
+	It("supports in-place upgrade compatibility across DrillOnlySucceeded and Succeeded in LastDrill and pruneHistory", func() {
+		ns := createTestNamespace("policy-upgrade-compat")
+		policy := newTestPolicy(ns, "upgrade-db", "0 2 * * *")
+		policy.Spec.Suspend = true
+		policy.Spec.HistoryLimit = v1alpha1.HistoryLimitSpec{
+			Successful: new(int32(2)),
+			Failed:     new(int32(2)),
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		createSucceededRun := func(name string, phase v1alpha1.RecoveryRunPhase, completedAt time.Time, rto int64, msg string) {
+			run := &v1alpha1.RecoveryRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: ns,
+					Labels:    map[string]string{naming.LabelPolicy: policy.Name},
+				},
+				Spec: v1alpha1.RecoveryRunSpec{
+					PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+				},
+			}
+			Expect(k8sClient.Create(ctx, run)).To(Succeed())
+			run.Status.Phase = phase
+			run.Status.CompletedAt = &metav1.Time{Time: completedAt}
+			run.Status.Message = msg
+			run.Status.Drill = &v1alpha1.DrillStatus{
+				Passed:     true,
+				RTOSeconds: new(rto),
+				Message:    msg,
+			}
+			Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+		}
+
+		tLegacyOldest := baseTime.Add(-30 * time.Minute)
+		tLegacyNewest := baseTime.Add(-20 * time.Minute)
+		tNewLatest := baseTime.Add(-10 * time.Minute)
+
+		createSucceededRun("legacy-succ-oldest", v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, tLegacyOldest, 30, "Legacy oldest")
+		createSucceededRun("legacy-succ-newest", v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, tLegacyNewest, 22, "Legacy newest")
+		createSucceededRun("new-succ-latest", v1alpha1.RecoveryRunPhaseSucceeded, tNewLatest, 15, "New latest")
+
+		reconciler := &RecoveryPolicyReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Clock:  func() time.Time { return baseTime },
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: ns, Name: policy.Name},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		var updatedPolicy v1alpha1.RecoveryPolicy
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: policy.Name}, &updatedPolicy)).To(Succeed())
+		Expect(updatedPolicy.Status.LastDrill).NotTo(BeNil())
+		Expect(updatedPolicy.Status.LastDrill.RunName).To(Equal("new-succ-latest"))
+		Expect(updatedPolicy.Status.LastDrill.Passed).To(BeTrue())
+		Expect(updatedPolicy.Status.LastDrill.LastSuccessAt).NotTo(BeNil())
+		Expect(updatedPolicy.Status.LastDrill.LastSuccessAt.UTC()).To(Equal(tNewLatest))
+
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "legacy-succ-oldest"}, &v1alpha1.RecoveryRun{}))).To(BeTrue())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "legacy-succ-newest"}, &v1alpha1.RecoveryRun{})).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "new-succ-latest"}, &v1alpha1.RecoveryRun{})).To(Succeed())
+
+		var remainingRuns v1alpha1.RecoveryRunList
+		Expect(k8sClient.List(ctx, &remainingRuns, client.InNamespace(ns))).To(Succeed())
+		Expect(remainingRuns.Items).To(HaveLen(2))
+	})
+
+	It("sets controller OwnerReference on scheduled RecoveryRuns and errors on cross-policy name collision", func() {
+		By("setting controller OwnerReference on cron-scheduled RecoveryRun")
+		ns1 := createTestNamespace("policy-ownerref")
+		policy := newTestPolicy(ns1, "owner-db", "* * * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns1, Name: policy.Name}, policy)).To(Succeed())
+
+		now := policy.CreationTimestamp.UTC().Add(5 * time.Minute)
+		expectedSlot := now.Truncate(time.Minute)
+		reconciler := &RecoveryPolicyReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Clock:  func() time.Time { return now },
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: ns1, Name: policy.Name},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		var createdRun v1alpha1.RecoveryRun
+		Expect(k8sClient.Get(ctx, types.NamespacedName{
+			Namespace: ns1,
+			Name:      naming.CronRunName(policy.Name, expectedSlot),
+		}, &createdRun)).To(Succeed())
+		Expect(metav1.IsControlledBy(&createdRun, policy)).To(BeTrue())
+
+		By("returning an error without advancing LastScheduledTime when target RecoveryRun belongs to another policy")
+		ns2 := createTestNamespace("policy-collision")
+		collidingPolicy := newTestPolicy(ns2, "collide-db", "* * * * *")
+		Expect(k8sClient.Create(ctx, collidingPolicy)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns2, Name: collidingPolicy.Name}, collidingPolicy)).To(Succeed())
+
+		collideNow := collidingPolicy.CreationTimestamp.UTC().Add(5 * time.Minute)
+		collideSlot := collideNow.Truncate(time.Minute)
+		foreignRun := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      naming.CronRunName(collidingPolicy.Name, collideSlot),
+				Namespace: ns2,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: "other-policy"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, foreignRun)).To(Succeed())
+
+		collideReconciler := &RecoveryPolicyReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Clock:  func() time.Time { return collideNow },
+		}
+		_, err = collideReconciler.Reconcile(ctx, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: ns2, Name: collidingPolicy.Name},
+		})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("other-policy"))
+
+		var updatedColliding v1alpha1.RecoveryPolicy
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns2, Name: collidingPolicy.Name}, &updatedColliding)).To(Succeed())
+		Expect(updatedColliding.Status.LastScheduledTime).To(BeNil())
+	})
+
+	It("tracks Suspended condition and never triggers a retroactive run on un-suspend even within 2h", func() {
+		ns := createTestNamespace("policy-unsuspend")
+		policy := newTestPolicy(ns, "unsuspend-db", "0 * * * *")
+		policy.Spec.Suspend = true
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: policy.Name}, policy)).To(Succeed())
+
+		baseDay := policy.CreationTimestamp.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+		suspendedSlot := baseDay.Add(10*time.Hour + 15*time.Minute) // 10:15:00 UTC
+		now := suspendedSlot.Add(250 * time.Millisecond)
+		countingClient := &countingStatusClient{Client: k8sClient}
+		reconciler := &RecoveryPolicyReconciler{
+			Client: countingClient,
+			Scheme: k8sClient.Scheme(),
+			Clock:  func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: policy.Name}}
+
+		res, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+		initialStatusUpdates := countingClient.statusUpdates
+		Expect(initialStatusUpdates).To(BeNumerically(">", 0))
+
+		var suspendedPolicy v1alpha1.RecoveryPolicy
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &suspendedPolicy)).To(Succeed())
+		suspCond := meta.FindStatusCondition(suspendedPolicy.Status.Conditions, conditionPolicySuspended)
+		Expect(suspCond).NotTo(BeNil())
+		Expect(suspCond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(suspCond.Reason).To(Equal("PolicySuspended"))
+		Expect(suspendedPolicy.Status.LastScheduledTime).NotTo(BeNil())
+		Expect(suspendedPolicy.Status.LastScheduledTime.UTC()).To(Equal(suspendedSlot))
+		initialRV := suspendedPolicy.ResourceVersion
+
+		By("reconciling an already-suspended policy with sub-second and multi-second clock progression without status writes")
+		now = suspendedSlot.Add(500 * time.Millisecond)
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+
+		now = suspendedSlot.Add(5 * time.Second)
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+
+		Expect(countingClient.statusUpdates).To(Equal(initialStatusUpdates))
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &suspendedPolicy)).To(Succeed())
+		Expect(suspendedPolicy.ResourceVersion).To(Equal(initialRV))
+		Expect(suspendedPolicy.Status.LastScheduledTime).NotTo(BeNil())
+		Expect(suspendedPolicy.Status.LastScheduledTime.UTC()).To(Equal(suspendedSlot))
+
+		// Advance clock to 11:10 (10 minutes after the 11:00 slot) and un-suspend.
+		now = baseDay.Add(11*time.Hour + 10*time.Minute)
+		suspendedPolicy.Spec.Suspend = false
+		Expect(k8sClient.Update(ctx, &suspendedPolicy)).To(Succeed())
+
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(50 * time.Minute))
+
+		var runList v1alpha1.RecoveryRunList
+		Expect(k8sClient.List(ctx, &runList, client.InNamespace(ns))).To(Succeed())
+		Expect(runList.Items).To(BeEmpty())
+
+		var activePolicy v1alpha1.RecoveryPolicy
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &activePolicy)).To(Succeed())
+		activeCond := meta.FindStatusCondition(activePolicy.Status.Conditions, conditionPolicySuspended)
+		Expect(activeCond).NotTo(BeNil())
+		Expect(activeCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(activeCond.Reason).To(Equal("PolicyActive"))
+		Expect(activePolicy.Status.LastScheduledTime).NotTo(BeNil())
+		Expect(activePolicy.Status.LastScheduledTime.UTC()).To(Equal(now))
+
+		By("transitioning active Suspended=False policy back to Suspend=True advances LastScheduledTime and avoids redundant status writes")
+		resuspendSlot := baseDay.Add(11*time.Hour + 25*time.Minute) // 11:25:00 UTC
+		now = resuspendSlot.Add(300 * time.Millisecond)
+		activePolicy.Spec.Suspend = true
+		Expect(k8sClient.Update(ctx, &activePolicy)).To(Succeed())
+
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+		afterResuspendUpdates := countingClient.statusUpdates
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &suspendedPolicy)).To(Succeed())
+		suspCond = meta.FindStatusCondition(suspendedPolicy.Status.Conditions, conditionPolicySuspended)
+		Expect(suspCond).NotTo(BeNil())
+		Expect(suspCond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(suspCond.Reason).To(Equal("PolicySuspended"))
+		Expect(suspendedPolicy.Status.LastScheduledTime).NotTo(BeNil())
+		Expect(suspendedPolicy.Status.LastScheduledTime.UTC()).To(Equal(resuspendSlot))
+		resuspendRV := suspendedPolicy.ResourceVersion
+
+		now = resuspendSlot.Add(800 * time.Millisecond)
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+
+		now = resuspendSlot.Add(5 * time.Second)
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+
+		Expect(countingClient.statusUpdates).To(Equal(afterResuspendUpdates))
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &suspendedPolicy)).To(Succeed())
+		Expect(suspendedPolicy.ResourceVersion).To(Equal(resuspendRV))
+		Expect(suspendedPolicy.Status.LastScheduledTime.UTC()).To(Equal(resuspendSlot))
+
+		// Un-suspend at 12:10 (10 minutes after the 12:00 slot): still zero retroactive runs.
+		now = baseDay.Add(12*time.Hour + 10*time.Minute)
+		suspendedPolicy.Spec.Suspend = false
+		Expect(k8sClient.Update(ctx, &suspendedPolicy)).To(Succeed())
+
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(50 * time.Minute))
+
+		Expect(k8sClient.List(ctx, &runList, client.InNamespace(ns))).To(Succeed())
+		Expect(runList.Items).To(BeEmpty())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &activePolicy)).To(Succeed())
+		activeCond = meta.FindStatusCondition(activePolicy.Status.Conditions, conditionPolicySuspended)
+		Expect(activeCond).NotTo(BeNil())
+		Expect(activeCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(activePolicy.Status.LastScheduledTime.UTC()).To(Equal(now))
+	})
+
+	It("skips stale missed schedules outside 2h window and fast-forwards >10000 missed steps", func() {
+		By("fast-forwarding daily 0 3 * * * schedule missed >2h ago without creating a run at 14:37")
+		nsDaily := createTestNamespace("policy-missed-daily")
+		dailyPolicy := newTestPolicy(nsDaily, "daily-missed-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, dailyPolicy)).To(Succeed())
+
+		nowDaily := time.Date(2026, 6, 16, 14, 37, 0, 0, time.UTC)
+		lastDaily := time.Date(2026, 6, 1, 3, 0, 0, 0, time.UTC)
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsDaily, Name: dailyPolicy.Name}, dailyPolicy)).To(Succeed())
+		dailyPolicy.Status.LastScheduledTime = &metav1.Time{Time: lastDaily}
+		Expect(k8sClient.Status().Update(ctx, dailyPolicy)).To(Succeed())
+
+		dailyReconciler := &RecoveryPolicyReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Clock:  func() time.Time { return nowDaily },
+		}
+		res, err := dailyReconciler.Reconcile(ctx, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: nsDaily, Name: dailyPolicy.Name},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		nextMorning := time.Date(2026, 6, 17, 3, 0, 0, 0, time.UTC)
+		Expect(res.RequeueAfter).To(Equal(nextMorning.Sub(nowDaily)))
+
+		var dailyRuns v1alpha1.RecoveryRunList
+		Expect(k8sClient.List(ctx, &dailyRuns, client.InNamespace(nsDaily))).To(Succeed())
+		Expect(dailyRuns.Items).To(BeEmpty())
+
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsDaily, Name: dailyPolicy.Name}, dailyPolicy)).To(Succeed())
+		Expect(dailyPolicy.Status.LastScheduledTime).NotTo(BeNil())
+		Expect(dailyPolicy.Status.LastScheduledTime.UTC()).To(Equal(nowDaily))
+
+		By("fast-forwarding * * * * * policy >20000 steps (15 days) within 2h window to latest due slot")
+		nsMin := createTestNamespace("policy-missed-min")
+		minPolicy := newTestPolicy(nsMin, "minutely-missed-db", "* * * * *")
+		Expect(k8sClient.Create(ctx, minPolicy)).To(Succeed())
+
+		nowMin := time.Date(2026, 6, 16, 14, 37, 42, 0, time.UTC)
+		expectedSlot := time.Date(2026, 6, 16, 14, 37, 0, 0, time.UTC)
+		lastMin := expectedSlot.Add(-15 * 24 * time.Hour)
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsMin, Name: minPolicy.Name}, minPolicy)).To(Succeed())
+		minPolicy.Status.LastScheduledTime = &metav1.Time{Time: lastMin}
+		Expect(k8sClient.Status().Update(ctx, minPolicy)).To(Succeed())
+
+		minReconciler := &RecoveryPolicyReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Clock:  func() time.Time { return nowMin },
+		}
+		res, err = minReconciler.Reconcile(ctx, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: nsMin, Name: minPolicy.Name},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(18 * time.Second))
+
+		var minRuns v1alpha1.RecoveryRunList
+		Expect(k8sClient.List(ctx, &minRuns, client.InNamespace(nsMin))).To(Succeed())
+		Expect(minRuns.Items).To(HaveLen(1))
+		Expect(minRuns.Items[0].Name).To(Equal(naming.CronRunName(minPolicy.Name, expectedSlot)))
+		Expect(metav1.IsControlledBy(&minRuns.Items[0], minPolicy)).To(BeTrue())
+
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsMin, Name: minPolicy.Name}, minPolicy)).To(Succeed())
+		Expect(minPolicy.Status.LastScheduledTime).NotTo(BeNil())
+		Expect(minPolicy.Status.LastScheduledTime.UTC()).To(Equal(expectedSlot))
 	})
 })

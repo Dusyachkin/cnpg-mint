@@ -38,6 +38,13 @@ rules:
       - cnpg-mint.io
     resources:
       - recoverypolicies
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - cnpg-mint.io
+    resources:
       - recoveryruns
     verbs:
       - create
@@ -59,6 +66,7 @@ rules:
   - apiGroups:
       - cnpg-mint.io
     resources:
+      - recoverypolicies/finalizers
       - recoveryruns/finalizers
     verbs:
       - update
