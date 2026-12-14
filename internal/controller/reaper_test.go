@@ -204,7 +204,7 @@ var _ = Describe("Reaper", func() {
 		Expect(k8sClient.Create(ctx, orphanMissingCluster)).To(Succeed())
 		Expect(k8sClient.Create(ctx, orphanMissingJob)).To(Succeed())
 
-		// 2. Orphans referencing a terminal (DrillOnlySucceeded) RecoveryRun.
+		// 2. Orphans referencing terminal (Succeeded and legacy DrillOnlySucceeded) RecoveryRuns.
 		doneRun := &v1alpha1.RecoveryRun{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "done-run",
@@ -215,13 +215,31 @@ var _ = Describe("Reaper", func() {
 			},
 		}
 		Expect(k8sClient.Create(ctx, doneRun)).To(Succeed())
-		doneRun.Status.Phase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		doneRun.Status.Phase = v1alpha1.RecoveryRunPhaseSucceeded
 		Expect(k8sClient.Status().Update(ctx, doneRun)).To(Succeed())
 
 		orphanDoneCluster := newMinimalCluster(ns, "mint-orphan-done", doneRun.Name)
 		orphanDoneJob := newMinimalJob(ns, "mint-orphan-done-verify", doneRun.Name)
 		Expect(k8sClient.Create(ctx, orphanDoneCluster)).To(Succeed())
 		Expect(k8sClient.Create(ctx, orphanDoneJob)).To(Succeed())
+
+		legacyDoneRun := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "legacy-done-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, legacyDoneRun)).To(Succeed())
+		legacyDoneRun.Status.Phase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		Expect(k8sClient.Status().Update(ctx, legacyDoneRun)).To(Succeed())
+
+		orphanLegacyCluster := newMinimalCluster(ns, "mint-orphan-legacy-done", legacyDoneRun.Name)
+		orphanLegacyJob := newMinimalJob(ns, "mint-orphan-legacy-done-verify", legacyDoneRun.Name)
+		Expect(k8sClient.Create(ctx, orphanLegacyCluster)).To(Succeed())
+		Expect(k8sClient.Create(ctx, orphanLegacyJob)).To(Succeed())
 
 		// 3. Resources belonging to an active (Verifying) RecoveryRun within timeouts.
 		activeRun := &v1alpha1.RecoveryRun{
@@ -258,6 +276,8 @@ var _ = Describe("Reaper", func() {
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: orphanMissingJob.Name}, &batchv1.Job{}))).To(BeTrue())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: orphanDoneCluster.Name}, &cnpgv1.Cluster{}))).To(BeTrue())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: orphanDoneJob.Name}, &batchv1.Job{}))).To(BeTrue())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: orphanLegacyCluster.Name}, &cnpgv1.Cluster{}))).To(BeTrue())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: orphanLegacyJob.Name}, &batchv1.Job{}))).To(BeTrue())
 
 		// Active RecoveryRun's Cluster and Job must remain untouched.
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: activeCluster.Name}, &cnpgv1.Cluster{})).To(Succeed())

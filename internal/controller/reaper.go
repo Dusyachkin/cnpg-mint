@@ -133,7 +133,7 @@ func (r *Reaper) enforceTimeouts(
 		run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
 		run.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseFailed
 		run.Status.PhaseStartedAt = &metav1.Time{Time: now}
-		run.Status.Message = truncateUTF8(msg, maxStatusMsgBytes)
+		run.Status.Message = naming.TruncateUTF8(msg, maxStatusMsgBytes)
 		if err := r.Client.Status().Update(ctx, run); err != nil {
 			if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 				return err

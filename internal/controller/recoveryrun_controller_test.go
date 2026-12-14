@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -152,8 +153,27 @@ func (w *conflictInjectingStatusWriter) Update(
 	return w.SubResourceWriter.Update(callCtx, obj, opts...)
 }
 
+type clusterCreateErrorClient struct {
+	client.Client
+	targetClusterName string
+	err               error
+}
+
+func (c *clusterCreateErrorClient) Create(
+	callCtx context.Context,
+	obj client.Object,
+	opts ...client.CreateOption,
+) error {
+	if cluster, ok := obj.(*cnpgv1.Cluster); ok &&
+		(c.targetClusterName == "" || cluster.Name == c.targetClusterName) &&
+		c.err != nil {
+		return c.err
+	}
+	return c.Client.Create(callCtx, obj, opts...)
+}
+
 var _ = Describe("RecoveryRun Controller", func() {
-	It("drives a full happy path Pending -> Queued -> Restoring -> Verifying -> CleaningUp -> DrillOnlySucceeded", func() {
+	It("drives a full happy path Pending -> Queued -> Restoring -> Verifying -> CleaningUp -> Succeeded", func() {
 		ns := createTestNamespace("run-happy")
 		policy := newTestPolicy(ns, "payments-db", "0 3 * * *")
 		policy.Spec.Verify.Enabled = new(true)
@@ -295,13 +315,13 @@ var _ = Describe("RecoveryRun Controller", func() {
 
 		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
 		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
-		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
 		Expect(run.Status.Drill.Passed).To(BeTrue())
 		Expect(run.Status.Drill.AmcheckPassed).To(Equal(new(true)))
 		Expect(run.Status.Drill.AssertionsPassed).To(Equal(new(true)))
 		Expect(run.Status.Drill.Message).To(Equal("All checks passed"))
 
-		By("reconciling CleaningUp -> deletes Cluster and Job, reaches DrillOnlySucceeded, and removes finalizer")
+		By("reconciling CleaningUp -> deletes Cluster and Job, reaches Succeeded, and removes finalizer")
 		// Pass 1 issues Delete on Job and Cluster.
 		_, err = reconciler.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
@@ -312,7 +332,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
-		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
 		Expect(run.Status.CompletedAt).NotTo(BeNil())
 		Expect(controllerutil.ContainsFinalizer(run, naming.FinalizerName)).To(BeFalse())
 
@@ -379,7 +399,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(run2.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseQueued))
 
 		// Once run1 finishes (reaches terminal phase), run2 acquires the slot and transitions to Restoring.
-		run1.Status.Phase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		run1.Status.Phase = v1alpha1.RecoveryRunPhaseSucceeded
 		Expect(k8sClient.Status().Update(ctx, run1)).To(Succeed())
 
 		_, err = reconciler.Reconcile(ctx, req2)
@@ -650,8 +670,8 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(k8sClient.Get(ctx, reqC1.NamespacedName, runC1)).To(Succeed())
 		Expect(runC1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseQueued))
 
-		// Mark runA1 terminal (DrillOnlySucceeded) -> frees both global slot and "heavy" group.
-		runA1.Status.Phase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		// Mark runA1 terminal (Succeeded) -> frees both global slot and "heavy" group.
+		runA1.Status.Phase = v1alpha1.RecoveryRunPhaseSucceeded
 		Expect(k8sClient.Status().Update(ctx, runA1)).To(Succeed())
 
 		// runC1 still waits behind runA2 in FIFO order now that "heavy" is free.
@@ -689,7 +709,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(k8sClient.Create(ctx, run)).To(Succeed())
 
 		run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
-		run.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		run.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseSucceeded
 		run.Status.ClusterName = naming.ClusterName(policy.Name, run.Name)
 		run.Status.PhaseStartedAt = &metav1.Time{Time: now}
 		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
@@ -709,7 +729,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 			return testutil.ToFloat64(metrics.RunsTotal.WithLabelValues(
 				policy.Name,
 				ns,
-				string(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded),
+				string(v1alpha1.RecoveryRunPhaseSucceeded),
 				"succeeded",
 			))
 		}
@@ -735,7 +755,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(counter()).To(Equal(1.0))
 
 		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
-		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
 		Expect(controllerutil.ContainsFinalizer(run, naming.FinalizerName)).To(BeTrue())
 
 		By("Pass 3: terminal branch removes finalizer via Patch without double-counting RunsTotal")
@@ -1027,7 +1047,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		expectedRPT := time.Date(2026, 6, 1, 2, 58, 0, 0, time.UTC)
 		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
 		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
-		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
 		Expect(run.Status.RecoveryPointTime).NotTo(BeNil())
 		Expect(run.Status.RecoveryPointTime.UTC()).To(Equal(expectedRPT))
 		Expect(run.Status.Drill).NotTo(BeNil())
@@ -1501,7 +1521,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 
 		queuedInNS1 := createRunWithPhase(ns1, "queued-ns1", v1alpha1.RecoveryRunPhaseQueued)
 		restoringInNS1 := createRunWithPhase(ns1, "restoring-ns1", v1alpha1.RecoveryRunPhaseRestoring)
-		terminalInNS1 := createRunWithPhase(ns1, "done-ns1", v1alpha1.RecoveryRunPhaseDrillOnlySucceeded)
+		terminalInNS1 := createRunWithPhase(ns1, "done-ns1", v1alpha1.RecoveryRunPhaseSucceeded)
 		_ = createRunWithPhase(ns2, "queued-ns2", v1alpha1.RecoveryRunPhaseQueued)
 
 		reconciler := &RecoveryRunReconciler{
@@ -1837,5 +1857,193 @@ var _ = Describe("RecoveryRun Controller", func() {
 			Client: mgr.GetClient(),
 			Scheme: mgr.GetScheme(),
 		}).SetupWithManager(mgr)).To(Succeed())
+	})
+
+	It("fails fast on 422 Invalid and 400 BadRequest Cluster create errors so queued runs proceed immediately", func() {
+		ns := createTestNamespace("run-failfast-cluster")
+		policy := newTestPolicy(ns, "failfast-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		t0 := time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC)
+		makeQueuedRun := func(name string, queuedAt time.Time) *v1alpha1.RecoveryRun {
+			r := &v1alpha1.RecoveryRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       name,
+					Namespace:  ns,
+					Finalizers: []string{naming.FinalizerName},
+				},
+				Spec: v1alpha1.RecoveryRunSpec{
+					PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+				},
+			}
+			Expect(k8sClient.Create(ctx, r)).To(Succeed())
+			r.Status.Phase = v1alpha1.RecoveryRunPhaseQueued
+			r.Status.QueuedAt = &metav1.Time{Time: queuedAt}
+			r.Status.PhaseStartedAt = &metav1.Time{Time: queuedAt}
+			r.Status.ClusterName = naming.ClusterName(policy.Name, r.Name)
+			Expect(k8sClient.Status().Update(ctx, r)).To(Succeed())
+			return r
+		}
+
+		run1 := makeQueuedRun("run-invalid", t0)
+		run2 := makeQueuedRun("run-next", t0.Add(time.Minute))
+		run3 := makeQueuedRun("run-badrequest", t0.Add(2*time.Minute))
+
+		req1 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run1.Name}}
+		req2 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run2.Name}}
+		req3 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run3.Name}}
+
+		errClient := &clusterCreateErrorClient{
+			Client:            k8sClient,
+			targetClusterName: run1.Status.ClusterName,
+			err: apierrors.NewInvalid(
+				schema.GroupKind{Group: "postgresql.cnpg.io", Kind: "Cluster"},
+				run1.Status.ClusterName,
+				field.ErrorList{field.Invalid(field.NewPath("spec", "storage", "size"), "bad", "invalid storage size")},
+			),
+		}
+
+		now := t0.Add(2 * time.Minute)
+		reconciler := &RecoveryRunReconciler{
+			Client:        errClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+
+		By("422 Invalid on run1 transitions Queued -> CleaningUp immediately instead of waiting 12h queueTimeout")
+		_, err := reconciler.Reconcile(ctx, req1)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req1.NamespacedName, run1)).To(Succeed())
+		Expect(run1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run1.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run1.Status.Message).To(ContainSubstring("Quarantine Cluster rejected by API server"))
+
+		By("finishing run1 cleanup to Failed frees the slot for run2")
+		_, err = reconciler.Reconcile(ctx, req1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, req1.NamespacedName, run1)).To(Succeed())
+		Expect(run1.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(controllerutil.ContainsFinalizer(run1, naming.FinalizerName)).To(BeFalse())
+
+		_, err = reconciler.Reconcile(ctx, req2)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, req2.NamespacedName, run2)).To(Succeed())
+		Expect(run2.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+
+		// Complete run2 so run3 can acquire the slot and test 400 BadRequest as well.
+		run2.Status.Phase = v1alpha1.RecoveryRunPhaseSucceeded
+		Expect(k8sClient.Status().Update(ctx, run2)).To(Succeed())
+
+		By("400 BadRequest on run3 also fails fast to CleaningUp")
+		errClient.targetClusterName = run3.Status.ClusterName
+		errClient.err = apierrors.NewBadRequest("malformed cluster spec")
+		_, err = reconciler.Reconcile(ctx, req3)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req3.NamespacedName, run3)).To(Succeed())
+		Expect(run3.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run3.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run3.Status.Message).To(ContainSubstring("Quarantine Cluster rejected by API server"))
+	})
+
+	It("preserves existing Cluster CreationTimestamp as RecoveryStartedAt when Cluster Create returns AlreadyExists", func() {
+		ns := createTestNamespace("run-already-exists-rto")
+		policy := newTestPolicy(ns, "rto-exists-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "rto-exists-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		cluster := newMinimalCluster(ns, clusterName, run.Name)
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: clusterName}, cluster)).To(Succeed())
+		Expect(cluster.CreationTimestamp.IsZero()).To(BeFalse())
+
+		t0 := cluster.CreationTimestamp.UTC()
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseQueued
+		run.Status.QueuedAt = &metav1.Time{Time: t0}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: t0}
+		run.Status.ClusterName = clusterName
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		// Advance clock by 25s to simulate a retry after a prior 409 Conflict on Status().Update.
+		now := t0.Add(25 * time.Second)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+		Expect(run.Status.RecoveryStartedAt).NotTo(BeNil())
+		Expect(run.Status.RecoveryStartedAt.UTC()).To(Equal(cluster.CreationTimestamp.UTC()))
+	})
+
+	It("records succeeded metric when CleaningUp completes with legacy DrillOnlySucceeded TerminalPhase", func() {
+		ns := createTestNamespace("run-legacy-cleanup-metric")
+		policy := newTestPolicy(ns, "legacy-metric-db", "0 3 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		metrics.RunsTotal.Reset()
+		DeferCleanup(metrics.RunsTotal.Reset)
+
+		now := time.Date(2026, 6, 1, 16, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "legacy-cleanup-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
+		run.Status.TerminalPhase = v1alpha1.RecoveryRunPhaseDrillOnlySucceeded
+		run.Status.ClusterName = naming.ClusterName(policy.Name, run.Name)
+		run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Name}, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded))
+		Expect(testutil.ToFloat64(metrics.RunsTotal.WithLabelValues(
+			policy.Name,
+			ns,
+			string(v1alpha1.RecoveryRunPhaseDrillOnlySucceeded),
+			"succeeded",
+		))).To(Equal(1.0))
 	})
 })
