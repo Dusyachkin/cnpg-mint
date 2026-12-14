@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+	"github.com/Dusyachkin/cnpg-mint/internal/worker"
 )
 
 func TestBuildVerifyJob(t *testing.T) {
@@ -75,6 +78,10 @@ func assertVerifyJobMeta(
 	}
 	if job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 {
 		t.Errorf("BackoffLimit = %v, want 0", job.Spec.BackoffLimit)
+	}
+	wantDeadline := int64(policy.Spec.Timeouts.GetVerifyTimeout().Seconds())
+	if job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds != wantDeadline {
+		t.Errorf("ActiveDeadlineSeconds = %v, want %d", job.Spec.ActiveDeadlineSeconds, wantDeadline)
 	}
 }
 
@@ -219,12 +226,12 @@ func assertVerifyJobEnv(t *testing.T, c corev1.Container, clusterName string) {
 	if !ok {
 		t.Fatalf("missing env var %q", VerifyConfigEnv)
 	}
-	var gotCfg VerifyJobConfig
+	var gotCfg worker.Config
 	if err := json.Unmarshal([]byte(cfgEnv.Value), &gotCfg); err != nil {
 		t.Fatalf("failed to unmarshal %s: %v", VerifyConfigEnv, err)
 	}
-	wantCfg := VerifyJobConfig{
-		Amcheck: AmcheckConfig{
+	wantCfg := worker.Config{
+		Amcheck: worker.AmcheckConfig{
 			Mode:             v1alpha1.AmcheckModeHeapAllIndexed,
 			Jobs:             4,
 			ExcludeDatabases: []string{"template0", "scratch"},
@@ -239,7 +246,7 @@ func assertVerifyJobEnv(t *testing.T, c corev1.Container, clusterName string) {
 		StatementTimeout: "30s",
 	}
 	if !reflect.DeepEqual(gotCfg, wantCfg) {
-		t.Errorf("VerifyJobConfig = %+v, want %+v", gotCfg, wantCfg)
+		t.Errorf("worker.Config = %+v, want %+v", gotCfg, wantCfg)
 	}
 }
 
@@ -259,7 +266,7 @@ func TestBuildVerifyJob_Defaults(t *testing.T) {
 			break
 		}
 	}
-	var cfg VerifyJobConfig
+	var cfg worker.Config
 	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
 		t.Fatalf("failed to unmarshal config: %v", err)
 	}
@@ -271,6 +278,22 @@ func TestBuildVerifyJob_Defaults(t *testing.T) {
 	}
 	if cfg.StatementTimeout != "30s" {
 		t.Errorf("StatementTimeout = %q, want 30s", cfg.StatementTimeout)
+	}
+	if job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds != 1200 {
+		t.Errorf("default ActiveDeadlineSeconds = %v, want 1200", job.Spec.ActiveDeadlineSeconds)
+	}
+}
+
+func TestBuildVerifyJob_CustomVerifyTimeout(t *testing.T) {
+	policy, run := basePolicyAndRun()
+	policy.Spec.Timeouts.Verify = &metav1.Duration{Duration: 7 * time.Minute}
+
+	job, err := BuildVerifyJob(policy, run, "mint-c1", "mint-c1-verify", "worker:latest")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds != 420 {
+		t.Errorf("ActiveDeadlineSeconds = %v, want 420", job.Spec.ActiveDeadlineSeconds)
 	}
 }
 

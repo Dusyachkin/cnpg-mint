@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
 
 const (
@@ -240,7 +241,7 @@ func DefaultWaitReady(ctx context.Context) error {
 	}
 }
 
-// Run executes pg_amcheck and all configured SQL assertions, returning a sanitized Result.
+// Run executes configured SQL assertions and pg_amcheck, returning a sanitized Result.
 func (r *Runner) Run(ctx context.Context) Result {
 	res := Result{
 		AmcheckPassed:    true,
@@ -260,16 +261,16 @@ func (r *Runner) Run(ctx context.Context) Result {
 
 	var failures []string
 
-	// 1. Run pg_amcheck
-	if errMsg := r.runAmcheck(ctx); errMsg != "" {
-		res.AmcheckPassed = false
-		failures = append(failures, errMsg)
-	}
-
-	// 2. Run SQL assertions
+	// 1. Run SQL assertions first for fast feedback on data integrity.
 	if errMsgs := r.runAssertions(ctx); len(errMsgs) > 0 {
 		res.AssertionsPassed = false
 		failures = append(failures, errMsgs...)
+	}
+
+	// 2. Run pg_amcheck.
+	if errMsg := r.runAmcheck(ctx); errMsg != "" {
+		res.AmcheckPassed = false
+		failures = append(failures, errMsg)
 	}
 
 	res.Passed = res.AmcheckPassed && res.AssertionsPassed
@@ -438,21 +439,7 @@ func sanitizeShortText(s string, maxBytes int) string {
 	if len(out) <= maxBytes {
 		return out
 	}
-	return truncateUTF8(out, maxBytes)
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	if maxBytes <= 3 {
-		return s[:maxBytes]
-	}
-	limit := maxBytes - 3
-	for limit > 0 && !utf8.RuneStart(s[limit]) {
-		limit--
-	}
-	return s[:limit] + "..."
+	return naming.TruncateUTF8(out, maxBytes)
 }
 
 // WriteTerminationResult serializes res as JSON and writes it to path,

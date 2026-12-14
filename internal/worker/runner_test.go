@@ -334,3 +334,43 @@ func TestWriteTerminationResult_SizeBound(t *testing.T) {
 		t.Fatalf("expected truncated message to end with '...', got %q", decoded.Message[len(decoded.Message)-10:])
 	}
 }
+
+func TestRunner_ExecutesAssertionsBeforeAmcheck(t *testing.T) {
+	var order []string
+	r := &Runner{
+		Config: Config{
+			Amcheck: AmcheckConfig{Mode: v1alpha1.AmcheckModeBtree, Jobs: 2},
+			Assertions: []v1alpha1.SQLAssertion{
+				{
+					Name:     "users_not_empty",
+					Database: "app",
+					Query:    "SELECT count(*) > 0 FROM users",
+				},
+			},
+		},
+		Executor: &fakeExecutor{
+			fn: func(ctx context.Context, assertion v1alpha1.SQLAssertion, timeout time.Duration) error {
+				order = append(order, "assertion")
+				return errors.New("assertion failed")
+			},
+		},
+		Exec: func(ctx context.Context, name string, args ...string) ([]byte, int, error) {
+			order = append(order, "amcheck")
+			return []byte("corruption detected"), 2, errors.New("exit status 2")
+		},
+	}
+
+	res := r.Run(context.Background())
+	if !reflect.DeepEqual(order, []string{"assertion", "amcheck"}) {
+		t.Fatalf("execution order = %v, want [assertion amcheck]", order)
+	}
+	if res.Passed {
+		t.Fatalf("expected Passed=false, got %+v", res)
+	}
+	if res.AssertionsPassed {
+		t.Fatalf("expected AssertionsPassed=false, got %+v", res)
+	}
+	if res.AmcheckPassed {
+		t.Fatalf("expected AmcheckPassed=false, got %+v", res)
+	}
+}

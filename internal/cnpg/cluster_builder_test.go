@@ -441,3 +441,30 @@ func TestBuildQuarantineCluster_ImagePullSecretsAndTolerations(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildQuarantineCluster_EnableSuperuserAccess(t *testing.T) {
+	cases := []struct {
+		name    string
+		enabled *bool
+		want    bool
+	}{
+		{name: "nil defaults to true", enabled: nil, want: true},
+		{name: "explicit true", enabled: new(true), want: true},
+		{name: "explicit false", enabled: new(false), want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy, run := basePolicyAndRun()
+			policy.Spec.Verify.Enabled = tc.enabled
+
+			cluster, err := BuildQuarantineCluster(policy, run, "mint-superuser-test")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cluster.Spec.EnableSuperuserAccess == nil || *cluster.Spec.EnableSuperuserAccess != tc.want {
+				t.Errorf("EnableSuperuserAccess = %v, want %v", cluster.Spec.EnableSuperuserAccess, tc.want)
+			}
+		})
+	}
+}
