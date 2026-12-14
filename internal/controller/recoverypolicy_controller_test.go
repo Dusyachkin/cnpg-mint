@@ -603,6 +603,59 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		Expect(activeCond.Reason).To(Equal("PolicyActive"))
 		Expect(activePolicy.Status.LastScheduledTime).NotTo(BeNil())
 		Expect(activePolicy.Status.LastScheduledTime.UTC()).To(Equal(now))
+
+		By("transitioning active Suspended=False policy back to Suspend=True advances LastScheduledTime and avoids redundant status writes")
+		resuspendSlot := baseDay.Add(11*time.Hour + 25*time.Minute) // 11:25:00 UTC
+		now = resuspendSlot.Add(300 * time.Millisecond)
+		activePolicy.Spec.Suspend = true
+		Expect(k8sClient.Update(ctx, &activePolicy)).To(Succeed())
+
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+		afterResuspendUpdates := countingClient.statusUpdates
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &suspendedPolicy)).To(Succeed())
+		suspCond = meta.FindStatusCondition(suspendedPolicy.Status.Conditions, conditionPolicySuspended)
+		Expect(suspCond).NotTo(BeNil())
+		Expect(suspCond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(suspCond.Reason).To(Equal("PolicySuspended"))
+		Expect(suspendedPolicy.Status.LastScheduledTime).NotTo(BeNil())
+		Expect(suspendedPolicy.Status.LastScheduledTime.UTC()).To(Equal(resuspendSlot))
+		resuspendRV := suspendedPolicy.ResourceVersion
+
+		now = resuspendSlot.Add(800 * time.Millisecond)
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+
+		now = resuspendSlot.Add(5 * time.Second)
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(reconcile.Result{}))
+
+		Expect(countingClient.statusUpdates).To(Equal(afterResuspendUpdates))
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &suspendedPolicy)).To(Succeed())
+		Expect(suspendedPolicy.ResourceVersion).To(Equal(resuspendRV))
+		Expect(suspendedPolicy.Status.LastScheduledTime.UTC()).To(Equal(resuspendSlot))
+
+		// Un-suspend at 12:10 (10 minutes after the 12:00 slot): still zero retroactive runs.
+		now = baseDay.Add(12*time.Hour + 10*time.Minute)
+		suspendedPolicy.Spec.Suspend = false
+		Expect(k8sClient.Update(ctx, &suspendedPolicy)).To(Succeed())
+
+		res, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(50 * time.Minute))
+
+		Expect(k8sClient.List(ctx, &runList, client.InNamespace(ns))).To(Succeed())
+		Expect(runList.Items).To(BeEmpty())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &activePolicy)).To(Succeed())
+		activeCond = meta.FindStatusCondition(activePolicy.Status.Conditions, conditionPolicySuspended)
+		Expect(activeCond).NotTo(BeNil())
+		Expect(activeCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(activePolicy.Status.LastScheduledTime.UTC()).To(Equal(now))
 	})
 
 	It("skips stale missed schedules outside 2h window and fast-forwards >10000 missed steps", func() {

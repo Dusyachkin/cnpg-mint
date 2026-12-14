@@ -141,7 +141,7 @@ func (r *RecoveryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 }
 
 func syncSuspendCondition(policy *v1alpha1.RecoveryPolicy, now time.Time) bool {
-	prevSuspended := meta.FindStatusCondition(policy.Status.Conditions, conditionPolicySuspended)
+	wasSuspended := meta.IsStatusConditionTrue(policy.Status.Conditions, conditionPolicySuspended)
 	if policy.Spec.Suspend {
 		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
 			Type:               conditionPolicySuspended,
@@ -150,8 +150,7 @@ func syncSuspendCondition(policy *v1alpha1.RecoveryPolicy, now time.Time) bool {
 			Reason:             "PolicySuspended",
 			Message:            "Policy scheduling is suspended",
 		})
-		if prevSuspended == nil || prevSuspended.Status != metav1.ConditionTrue ||
-			policy.Status.LastScheduledTime == nil || policy.Status.LastScheduledTime.IsZero() {
+		if !wasSuspended || policy.Status.LastScheduledTime == nil || policy.Status.LastScheduledTime.IsZero() {
 			nowSec := now.Truncate(time.Second)
 			if policy.Status.LastScheduledTime == nil || policy.Status.LastScheduledTime.IsZero() || policy.Status.LastScheduledTime.UTC().Before(nowSec) {
 				policy.Status.LastScheduledTime = &metav1.Time{Time: nowSec}
@@ -160,7 +159,7 @@ func syncSuspendCondition(policy *v1alpha1.RecoveryPolicy, now time.Time) bool {
 		return true
 	}
 
-	if prevSuspended != nil && prevSuspended.Status == metav1.ConditionTrue {
+	if wasSuspended {
 		policy.Status.LastScheduledTime = &metav1.Time{Time: now.Truncate(time.Second)}
 	}
 	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
