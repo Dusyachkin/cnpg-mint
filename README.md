@@ -75,7 +75,7 @@ Instead of brittle ad-hoc cron scripts, **cnpg-mint** turns DR drills into a dec
 | Kubernetes | `1.28+` | Built against `k8s.io/api v0.37` |
 | CloudNativePG | `postgresql.cnpg.io/v1` | Built against `cloudnative-pg/api v1.31.0` |
 | Backup Plugins | CNPG-I (`plugin-barman-cloud`, generic external cluster plugins) | Uses `ObjectStore` or generic CNPG-I plugin parameters |
-| PostgreSQL | `14` – `18` | Worker ships `postgresql-client-18` (`pg_amcheck`, `psql`) |
+| PostgreSQL | `14` – `18` | Worker ships `postgresql-client-18` (`pg_amcheck`) and `pgx` |
 
 ## Installation
 
@@ -113,7 +113,10 @@ helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
 kubectl apply -f https://github.com/Dusyachkin/cnpg-mint/releases/latest/download/install.yaml
 ```
 
-The static bundle installs into `cnpg-mint-system` by default. For custom namespaces, Prometheus `ServiceMonitor`, or quarantine `NetworkPolicy` configuration, prefer the Helm chart.
+The static bundle installs into `cnpg-mint-quarantine` by default. For custom namespaces, Prometheus `ServiceMonitor`, or quarantine `NetworkPolicy` configuration, prefer the Helm chart.
+
+> [!WARNING]
+> The static `install.yaml` manifest creates and manages the `cnpg-mint-quarantine` `Namespace`. Running `kubectl delete -f install.yaml` will delete the entire `cnpg-mint-quarantine` namespace and all resources inside it.
 
 </details>
 
@@ -166,7 +169,7 @@ spec:
     assertions:
       - name: orders-non-empty
         database: orders
-        query: "SELECT count(*) > 0 FROM orders"
+        query: "SELECT EXISTS (SELECT 1 FROM orders)"
   timeouts:
     queue: 12h
     recovery: 30m
@@ -204,12 +207,15 @@ kubectl -n cnpg-mint-quarantine get recoverypolicies,recoveryruns
 | `cnpg_mint_drill_last_success_timestamp_seconds` | Gauge | `policy`, `policy_namespace` | Unix timestamp of the last successful DR drill |
 | `cnpg_mint_drill_rto_seconds` | Gauge | `policy`, `policy_namespace` | Time from restore start to a healthy cluster |
 | `cnpg_mint_drill_rpo_seconds` | Gauge | `policy`, `policy_namespace` | Age of the recovery point from PostgreSQL logs |
+| `cnpg_mint_policy_schedule_valid` | Gauge | `policy`, `policy_namespace` | Whether the `RecoveryPolicy` cron schedule is valid (`1` = valid, `0` = invalid) |
+| `cnpg_mint_policy_suspended` | Gauge | `policy`, `policy_namespace` | Whether the `RecoveryPolicy` is suspended (`1` = suspended, `0` = active) |
+| `cnpg_mint_policy_created_timestamp_seconds` | Gauge | `policy`, `policy_namespace` | Unix timestamp when the `RecoveryPolicy` was created |
 | `cnpg_mint_runs_total` | Counter | `policy`, `policy_namespace`, `phase`, `result` | Total completed `RecoveryRun` transitions (`succeeded` / `failed`) |
 
 > [!NOTE]
 > If PostgreSQL recovery logs contain no usable recovery timestamp, the operator skips the RPO threshold check and omits `cnpg_mint_drill_rpo_seconds`.
 
-A ready-to-use Prometheus Operator `PrometheusRule` example (alerting on failed drills, stale successful drills, and repeated run failures) is provided in [examples/monitoring/prometheusrule.yaml](examples/monitoring/prometheusrule.yaml):
+A ready-to-use Prometheus Operator `PrometheusRule` example (alerting on failed drills, stale successful drills, repeated run failures, and invalid cron schedules) is provided in [examples/monitoring/prometheusrule.yaml](examples/monitoring/prometheusrule.yaml):
 
 ```bash
 kubectl apply -f examples/monitoring/prometheusrule.yaml

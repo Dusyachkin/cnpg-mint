@@ -144,7 +144,7 @@ spec:
     assertions:
       - name: orders-non-empty
         database: orders
-        query: "SELECT count(*) > 0 FROM orders"
+        query: "SELECT EXISTS (SELECT 1 FROM orders)"
 ```
 
 ## In-Cluster HTTP S3 (`ObjectStore`)
@@ -233,7 +233,6 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 | `controller.leaderElect` | Enable leader election for controller-manager | `true` |
 | `controller.maxConcurrent` | Maximum number of concurrent DR drills | `1` |
 | `controller.reaperInterval` | Interval for orphaned cluster/job cleanup Reaper | `1m` |
-| `controller.watchNamespaces` | Comma-separated namespaces to watch (defaults to release namespace) | `""` |
 | `controller.extraArgs` | Extra CLI arguments passed to `/manager` | `[]` |
 
 ### ServiceAccount & RBAC
@@ -252,7 +251,7 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 |---|---|---|
 | `metrics.enabled` | Expose Prometheus metrics endpoint | `true` |
 | `metrics.secure` | Serve metrics over HTTPS with K8s authn/authz | `true` |
-| `metrics.port` | Metrics port (uses `8443` for HTTPS or `8080` when `secure: false`) | `8443` |
+| `metrics.port` | Optional explicit metrics port override (uses `8443` for HTTPS or `8080` when `secure: false`) | `null` |
 | `metrics.rbac.create` | Create RBAC for metrics authentication/authorization | `true` |
 | `metrics.service.type` | Metrics Kubernetes Service type | `ClusterIP` |
 | `metrics.service.annotations` | Metrics Service annotations | `{}` |
@@ -277,12 +276,13 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 | `quarantineNetworkPolicies.cnpgSystemNamespace` | Namespace where CloudNativePG operator runs | `cnpg-system` |
 | `quarantineNetworkPolicies.dnsNamespace` | Namespace where cluster DNS pods run | `kube-system` |
 | `quarantineNetworkPolicies.dnsPodLabels` | Label selector for DNS pods | `{"k8s-app": "kube-dns"}` |
-| `quarantineNetworkPolicies.kubeApiServer.port` | Kubernetes API server port | `6443` |
+| `quarantineNetworkPolicies.kubeApiServer.ports` | Kubernetes API server ports | `[443, 6443]` |
 | `quarantineNetworkPolicies.kubeApiServer.cidrs` | Post-DNAT Kubernetes API server CIDRs | `[]` |
 | `quarantineNetworkPolicies.objectStore.ports` | Object storage egress ports (PG pods only) | `[443]` |
 | `quarantineNetworkPolicies.objectStore.cidrs` | Read-only object storage CIDRs (PG pods only) | `[]` |
 | `quarantineNetworkPolicies.objectStore.peers` | Read-only object storage `NetworkPolicyPeer` selectors (PG pods only) | `[]` |
-| `quarantineNetworkPolicies.metricsIngressNamespaceSelector` | Namespace selector allowed to scrape manager metrics | `{}` |
+| `quarantineNetworkPolicies.metricsIngress.enabled` | Allow ingress traffic to the manager metrics port | `true` |
+| `quarantineNetworkPolicies.metricsIngress.namespaceSelector` | Namespace selector allowed to scrape manager metrics (`{}` allows all namespaces) | `{}` |
 
 ### Pod Scheduling, Resources & Security
 

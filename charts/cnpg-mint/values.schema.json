@@ -87,6 +87,7 @@
     },
     "controller": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "leaderElect": {
           "type": "boolean"
@@ -98,9 +99,6 @@
         "reaperInterval": {
           "type": "string",
           "minLength": 1
-        },
-        "watchNamespaces": {
-          "type": "string"
         },
         "extraArgs": {
           "type": "array",
@@ -120,7 +118,7 @@
           "type": "boolean"
         },
         "port": {
-          "type": "integer",
+          "type": ["integer", "null"],
           "minimum": 1,
           "maximum": 65535
         },
@@ -219,6 +217,14 @@
         "kubeApiServer": {
           "type": "object",
           "properties": {
+            "ports": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              }
+            },
             "port": {
               "type": "integer",
               "minimum": 1,
@@ -254,6 +260,17 @@
               "items": {
                 "type": "object"
               }
+            }
+          }
+        },
+        "metricsIngress": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "namespaceSelector": {
+              "type": "object"
             }
           }
         },

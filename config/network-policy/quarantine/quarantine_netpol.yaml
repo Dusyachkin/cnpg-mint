@@ -69,6 +69,8 @@ spec:
     #         cidr: 198.51.100.10/32
     #   ports:
     #     - protocol: TCP
+    #       port: 443
+    #     - protocol: TCP
     #       port: 6443
     # 2. Read-only S3 / object storage endpoint (required for archive recovery):
     # - to:
@@ -150,5 +152,7 @@ spec:
     #     - ipBlock:
     #         cidr: 198.51.100.10/32
     #   ports:
+    #     - protocol: TCP
+    #       port: 443
     #     - protocol: TCP
     #       port: 6443

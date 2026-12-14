@@ -34,9 +34,6 @@ controller:
   leaderElect: true
   maxConcurrent: 1
   reaperInterval: 1m
-  # Optional comma-separated list of namespaces to watch.
-  # Defaults to the release namespace via the downward API.
-  watchNamespaces: ""
   extraArgs: []
 
 metrics:
@@ -44,7 +41,8 @@ metrics:
   # Serve metrics over HTTPS with Kubernetes authn/authz (TokenReview/SubjectAccessReview).
   # Set to false to serve plain HTTP on port 8080 inside the cluster.
   secure: true
-  port: 8443
+  # Optional explicit port override; defaults to 8443 when secure=true or 8080 when secure=false.
+  port: null
   rbac:
     create: true
   service:
@@ -75,7 +73,9 @@ quarantineNetworkPolicies:
     k8s-app: kube-dns
   # Post-DNAT Kubernetes API server CIDRs required by CNPG instance-manager and controller-manager.
   kubeApiServer:
-    port: 6443
+    ports:
+      - 443
+      - 6443
     cidrs: []
     # - 198.51.100.10/32
   # Read-only S3 / object storage endpoints allowed ONLY for ephemeral PostgreSQL pods (never worker Jobs).
@@ -91,10 +91,13 @@ quarantineNetworkPolicies:
     #   podSelector:
     #     matchLabels:
     #       app.kubernetes.io/name: rustfs
-  # Optional namespace selector allowed to scrape the manager metrics endpoint.
-  metricsIngressNamespaceSelector: {}
-  # matchLabels:
-  #   metrics: enabled
+  # Allow scraping the manager metrics endpoint from Prometheus / monitoring pods.
+  metricsIngress:
+    enabled: true
+    # Optional namespace selector; {} allows scraping from any namespace on the metrics port.
+    namespaceSelector: {}
+    # matchLabels:
+    #   monitoring: "true"
 
 podAnnotations: {}
 podLabels: {}
