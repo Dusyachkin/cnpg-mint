@@ -31,13 +31,21 @@ func TestDrillCollector_CollectAndDeletion(t *testing.T) {
 
 	successTime := metav1.NewTime(time.Unix(1700000000, 0).UTC())
 	olderSuccessTime := metav1.NewTime(time.Unix(1699900000, 0).UTC())
+	createdTime := metav1.NewTime(time.Unix(1699800000, 0).UTC())
 
 	policyPassed := &v1alpha1.RecoveryPolicy{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "orders-db",
-			Namespace: testMetricsNamespace,
+			Name:              "orders-db",
+			Namespace:         testMetricsNamespace,
+			CreationTimestamp: createdTime,
 		},
 		Status: v1alpha1.RecoveryPolicyStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:   conditionScheduleValid,
+					Status: metav1.ConditionTrue,
+				},
+			},
 			LastDrill: &v1alpha1.DrillSummary{
 				RunName:       "orders-db-1",
 				Passed:        true,
@@ -50,10 +58,17 @@ func TestDrillCollector_CollectAndDeletion(t *testing.T) {
 
 	policyFailed := &v1alpha1.RecoveryPolicy{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "billing-db",
-			Namespace: testMetricsNamespace,
+			Name:              "billing-db",
+			Namespace:         testMetricsNamespace,
+			CreationTimestamp: createdTime,
 		},
 		Status: v1alpha1.RecoveryPolicyStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:   conditionScheduleValid,
+					Status: metav1.ConditionTrue,
+				},
+			},
 			LastDrill: &v1alpha1.DrillSummary{
 				RunName:       "billing-db-2",
 				Passed:        false,
@@ -66,17 +81,44 @@ func TestDrillCollector_CollectAndDeletion(t *testing.T) {
 
 	policyNoDrill := &v1alpha1.RecoveryPolicy{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "fresh-db",
-			Namespace: testMetricsNamespace,
+			Name:              "fresh-db",
+			Namespace:         testMetricsNamespace,
+			CreationTimestamp: createdTime,
 		},
 		Status: v1alpha1.RecoveryPolicyStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:   conditionScheduleValid,
+					Status: metav1.ConditionTrue,
+				},
+			},
+			LastDrill: nil,
+		},
+	}
+
+	policyBroken := &v1alpha1.RecoveryPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "broken-db",
+			Namespace:         testMetricsNamespace,
+			CreationTimestamp: createdTime,
+		},
+		Spec: v1alpha1.RecoveryPolicySpec{
+			Suspend: true,
+		},
+		Status: v1alpha1.RecoveryPolicyStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:   conditionScheduleValid,
+					Status: metav1.ConditionFalse,
+				},
+			},
 			LastDrill: nil,
 		},
 	}
 
 	cl := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(policyPassed, policyFailed, policyNoDrill).
+		WithObjects(policyPassed, policyFailed, policyNoDrill, policyBroken).
 		Build()
 
 	reg := prometheus.NewRegistry()
@@ -85,11 +127,12 @@ func TestDrillCollector_CollectAndDeletion(t *testing.T) {
 		t.Fatalf("failed to register DrillCollector: %v", err)
 	}
 
-	// orders-db emits 4 metrics (status, last_success, rto, rpo)
-	// billing-db emits 3 metrics (status, last_success, rto; rpo is nil)
-	// fresh-db emits 0 metrics (LastDrill is nil)
-	if got := testutil.CollectAndCount(collector); got != 7 {
-		t.Fatalf("expected 7 metric series, got %d", got)
+	// orders-db emits 4 drill + 3 policy = 7 metrics
+	// billing-db emits 3 drill + 3 policy = 6 metrics (rpo is nil)
+	// fresh-db emits 0 drill + 3 policy = 3 metrics (LastDrill is nil)
+	// broken-db emits 0 drill + 3 policy = 3 metrics (LastDrill is nil)
+	if got := testutil.CollectAndCount(collector); got != 19 {
+		t.Fatalf("expected 19 metric series, got %d", got)
 	}
 
 	expected := `
@@ -108,18 +151,39 @@ cnpg_mint_drill_rto_seconds{policy="orders-db",policy_namespace="quarantine"} 12
 # TYPE cnpg_mint_drill_status gauge
 cnpg_mint_drill_status{policy="billing-db",policy_namespace="quarantine"} 0
 cnpg_mint_drill_status{policy="orders-db",policy_namespace="quarantine"} 1
+# HELP cnpg_mint_policy_created_timestamp_seconds Unix timestamp in seconds when the RecoveryPolicy was created.
+# TYPE cnpg_mint_policy_created_timestamp_seconds gauge
+cnpg_mint_policy_created_timestamp_seconds{policy="billing-db",policy_namespace="quarantine"} 1.6998e+09
+cnpg_mint_policy_created_timestamp_seconds{policy="broken-db",policy_namespace="quarantine"} 1.6998e+09
+cnpg_mint_policy_created_timestamp_seconds{policy="fresh-db",policy_namespace="quarantine"} 1.6998e+09
+cnpg_mint_policy_created_timestamp_seconds{policy="orders-db",policy_namespace="quarantine"} 1.6998e+09
+# HELP cnpg_mint_policy_schedule_valid Whether the RecoveryPolicy cron schedule is valid (1 = valid, 0 = invalid).
+# TYPE cnpg_mint_policy_schedule_valid gauge
+cnpg_mint_policy_schedule_valid{policy="billing-db",policy_namespace="quarantine"} 1
+cnpg_mint_policy_schedule_valid{policy="broken-db",policy_namespace="quarantine"} 0
+cnpg_mint_policy_schedule_valid{policy="fresh-db",policy_namespace="quarantine"} 1
+cnpg_mint_policy_schedule_valid{policy="orders-db",policy_namespace="quarantine"} 1
+# HELP cnpg_mint_policy_suspended Whether the RecoveryPolicy is suspended (1 = suspended, 0 = active).
+# TYPE cnpg_mint_policy_suspended gauge
+cnpg_mint_policy_suspended{policy="billing-db",policy_namespace="quarantine"} 0
+cnpg_mint_policy_suspended{policy="broken-db",policy_namespace="quarantine"} 1
+cnpg_mint_policy_suspended{policy="fresh-db",policy_namespace="quarantine"} 0
+cnpg_mint_policy_suspended{policy="orders-db",policy_namespace="quarantine"} 0
 `
 	if err := testutil.GatherAndCompare(reg, strings.NewReader(expected)); err != nil {
 		t.Fatalf("metrics mismatch before deletion:\n%v", err)
 	}
 
-	// Delete orders-db and verify its series disappear immediately on the next scrape.
+	// Delete orders-db and broken-db and verify their series disappear immediately on the next scrape.
 	if err := cl.Delete(context.Background(), policyPassed); err != nil {
 		t.Fatalf("failed to delete policyPassed: %v", err)
 	}
+	if err := cl.Delete(context.Background(), policyBroken); err != nil {
+		t.Fatalf("failed to delete policyBroken: %v", err)
+	}
 
-	if got := testutil.CollectAndCount(collector); got != 3 {
-		t.Fatalf("expected 3 metric series after deleting orders-db, got %d", got)
+	if got := testutil.CollectAndCount(collector); got != 9 {
+		t.Fatalf("expected 9 metric series after deleting orders-db and broken-db, got %d", got)
 	}
 
 	expectedAfterDelete := `
@@ -132,9 +196,56 @@ cnpg_mint_drill_rto_seconds{policy="billing-db",policy_namespace="quarantine"} 2
 # HELP cnpg_mint_drill_status Result of the latest DR drill (1 = passed, 0 = failed).
 # TYPE cnpg_mint_drill_status gauge
 cnpg_mint_drill_status{policy="billing-db",policy_namespace="quarantine"} 0
+# HELP cnpg_mint_policy_created_timestamp_seconds Unix timestamp in seconds when the RecoveryPolicy was created.
+# TYPE cnpg_mint_policy_created_timestamp_seconds gauge
+cnpg_mint_policy_created_timestamp_seconds{policy="billing-db",policy_namespace="quarantine"} 1.6998e+09
+cnpg_mint_policy_created_timestamp_seconds{policy="fresh-db",policy_namespace="quarantine"} 1.6998e+09
+# HELP cnpg_mint_policy_schedule_valid Whether the RecoveryPolicy cron schedule is valid (1 = valid, 0 = invalid).
+# TYPE cnpg_mint_policy_schedule_valid gauge
+cnpg_mint_policy_schedule_valid{policy="billing-db",policy_namespace="quarantine"} 1
+cnpg_mint_policy_schedule_valid{policy="fresh-db",policy_namespace="quarantine"} 1
+# HELP cnpg_mint_policy_suspended Whether the RecoveryPolicy is suspended (1 = suspended, 0 = active).
+# TYPE cnpg_mint_policy_suspended gauge
+cnpg_mint_policy_suspended{policy="billing-db",policy_namespace="quarantine"} 0
+cnpg_mint_policy_suspended{policy="fresh-db",policy_namespace="quarantine"} 0
 `
 	if err := testutil.GatherAndCompare(reg, strings.NewReader(expectedAfterDelete)); err != nil {
 		t.Fatalf("metrics mismatch after deletion:\n%v", err)
+	}
+}
+
+func TestDrillCollector_OmitsAbsentConditionAndZeroCreationTimestamp(t *testing.T) {
+	scheme := newTestScheme(t)
+
+	policyUnreconciled := &v1alpha1.RecoveryPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pending-db",
+			Namespace: testMetricsNamespace,
+		},
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(policyUnreconciled).
+		Build()
+
+	reg := prometheus.NewRegistry()
+	collector := NewDrillCollector(cl)
+	if err := reg.Register(collector); err != nil {
+		t.Fatalf("failed to register DrillCollector: %v", err)
+	}
+
+	if got := testutil.CollectAndCount(collector); got != 1 {
+		t.Fatalf("expected 1 metric series (suspended only), got %d", got)
+	}
+
+	expected := `
+# HELP cnpg_mint_policy_suspended Whether the RecoveryPolicy is suspended (1 = suspended, 0 = active).
+# TYPE cnpg_mint_policy_suspended gauge
+cnpg_mint_policy_suspended{policy="pending-db",policy_namespace="quarantine"} 0
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(expected)); err != nil {
+		t.Fatalf("metrics mismatch for unreconciled policy:\n%v", err)
 	}
 }
 

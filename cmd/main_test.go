@@ -1,7 +1,9 @@
 package main
 
 import (
-	"slices"
+	"context"
+	"net/http"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -9,37 +11,35 @@ import (
 )
 
 const (
-	testQuarantineNS = "cnpg-mint-quarantine"
-	testNSAlpha      = "ns-a"
-	testNSBeta       = "ns-b"
+	testQuarantineNS   = "cnpg-mint-quarantine"
+	errContainSingleNS = "single namespace"
 )
 
-func TestParseWatchNamespaces(t *testing.T) {
+type fakeCacheSyncWaiter struct {
+	synced bool
+}
+
+func (f fakeCacheSyncWaiter) WaitForCacheSync(context.Context) bool {
+	return f.synced
+}
+
+func TestParseWatchNamespace(t *testing.T) {
 	tests := []struct {
-		name    string
-		raw     string
-		want    []string
-		wantErr bool
+		name           string
+		raw            string
+		want           string
+		wantErr        bool
+		wantErrContain string
 	}{
 		{
-			name: "single namespace",
+			name: "single valid namespace",
 			raw:  testQuarantineNS,
-			want: []string{testQuarantineNS},
+			want: testQuarantineNS,
 		},
 		{
-			name: "single namespace with surrounding spaces",
-			raw:  "  " + testQuarantineNS + "  ",
-			want: []string{testQuarantineNS},
-		},
-		{
-			name: "multiple namespaces",
-			raw:  testNSAlpha + ", " + testNSBeta + " ,ns-c",
-			want: []string{testNSAlpha, testNSBeta, "ns-c"},
-		},
-		{
-			name: "duplicate namespaces deduplicated preserving order",
-			raw:  testNSAlpha + ", " + testNSBeta + ", " + testNSAlpha,
-			want: []string{testNSAlpha, testNSBeta},
+			name: "single valid namespace with surrounding spaces",
+			raw:  "  quarantine-a  ",
+			want: "quarantine-a",
 		},
 		{
 			name:    "empty string rejected",
@@ -52,66 +52,91 @@ func TestParseWatchNamespaces(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "trailing comma rejected",
-			raw:     "ns-a,",
+			name:           "comma-separated namespaces rejected",
+			raw:            "ns-a,ns-b",
+			wantErr:        true,
+			wantErrContain: errContainSingleNS,
+		},
+		{
+			name:           "trailing comma rejected",
+			raw:            "ns-a,",
+			wantErr:        true,
+			wantErrContain: errContainSingleNS,
+		},
+		{
+			name:           "leading comma rejected",
+			raw:            ",ns-a",
+			wantErr:        true,
+			wantErrContain: errContainSingleNS,
+		},
+		{
+			name:    "uppercase rejected by DNS-1123 check",
+			raw:     "UPPER_CASE",
 			wantErr: true,
 		},
 		{
-			name:    "leading comma rejected",
-			raw:     ",ns-a",
-			wantErr: true,
-		},
-		{
-			name:    "empty middle entry rejected",
-			raw:     "ns-a, ,ns-b",
+			name:    "slash rejected by DNS-1123 check",
+			raw:     "bad/ns",
 			wantErr: true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseWatchNamespaces(tc.raw)
+			got, err := parseWatchNamespace(tc.raw)
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("parseWatchNamespaces(%q) = %v, want error", tc.raw, got)
+					t.Fatalf("parseWatchNamespace(%q) = %q, want error", tc.raw, got)
+				}
+				if tc.wantErrContain != "" && !strings.Contains(err.Error(), tc.wantErrContain) {
+					t.Fatalf("parseWatchNamespace(%q) error = %q, want containing %q", tc.raw, err.Error(), tc.wantErrContain)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("parseWatchNamespaces(%q) unexpected error: %v", tc.raw, err)
+				t.Fatalf("parseWatchNamespace(%q) unexpected error: %v", tc.raw, err)
 			}
-			if !slices.Equal(got, tc.want) {
-				t.Fatalf("parseWatchNamespaces(%q) = %v, want %v", tc.raw, got, tc.want)
+			if got != tc.want {
+				t.Fatalf("parseWatchNamespace(%q) = %q, want %q", tc.raw, got, tc.want)
 			}
 		})
 	}
 }
 
-func TestGetWatchNamespaces(t *testing.T) {
-	t.Run("unset fails", func(t *testing.T) {
+func TestGetWatchNamespace(t *testing.T) {
+	t.Run("empty fails", func(t *testing.T) {
 		t.Setenv("WATCH_NAMESPACE", "")
-		if _, err := getWatchNamespaces(); err == nil {
+		if _, err := getWatchNamespace(); err == nil {
 			t.Fatal("expected error for empty WATCH_NAMESPACE")
 		}
 	})
 
-	t.Run("valid multi-namespace succeeds", func(t *testing.T) {
-		t.Setenv("WATCH_NAMESPACE", "quarantine-a, quarantine-b")
-		got, err := getWatchNamespaces()
+	t.Run("comma-separated fails", func(t *testing.T) {
+		t.Setenv("WATCH_NAMESPACE", "quarantine-a,quarantine-b")
+		if _, err := getWatchNamespace(); err == nil {
+			t.Fatal("expected error for multi-namespace WATCH_NAMESPACE")
+		}
+	})
+
+	t.Run("valid single namespace succeeds", func(t *testing.T) {
+		t.Setenv("WATCH_NAMESPACE", "  quarantine-a  ")
+		got, err := getWatchNamespace()
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		want := []string{"quarantine-a", "quarantine-b"}
-		if !slices.Equal(got, want) {
-			t.Fatalf("got %v, want %v", got, want)
+		if got != "quarantine-a" {
+			t.Fatalf("got %q, want %q", got, "quarantine-a")
 		}
 	})
 }
 
-func TestSetupCacheNamespaces_StripsManagedFields(t *testing.T) {
-	opts := setupCacheNamespaces([]string{testNSAlpha, testNSBeta})
-	if len(opts.DefaultNamespaces) != 2 {
-		t.Fatalf("expected 2 namespaces, got %d", len(opts.DefaultNamespaces))
+func TestSetupCacheNamespace_StripsManagedFields(t *testing.T) {
+	opts := setupCacheNamespace(testQuarantineNS)
+	if len(opts.DefaultNamespaces) != 1 {
+		t.Fatalf("expected 1 namespace, got %d", len(opts.DefaultNamespaces))
+	}
+	if _, ok := opts.DefaultNamespaces[testQuarantineNS]; !ok {
+		t.Fatalf("expected DefaultNamespaces to contain %q, got %v", testQuarantineNS, opts.DefaultNamespaces)
 	}
 	if _, ok := opts.DefaultNamespaces[""]; ok {
 		t.Fatal("DefaultNamespaces must never contain empty cluster-wide key")
@@ -123,7 +148,7 @@ func TestSetupCacheNamespaces_StripsManagedFields(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-pod",
-			Namespace: testNSAlpha,
+			Namespace: testQuarantineNS,
 			ManagedFields: []metav1.ManagedFieldsEntry{
 				{Manager: "test-manager"},
 			},
@@ -140,4 +165,25 @@ func TestSetupCacheNamespaces_StripsManagedFields(t *testing.T) {
 	if len(outPod.ManagedFields) != 0 {
 		t.Fatalf("expected ManagedFields to be stripped, got %v", outPod.ManagedFields)
 	}
+}
+
+func TestCacheSyncReadyzCheck(t *testing.T) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/readyz", nil)
+	if err != nil {
+		t.Fatalf("failed to build request: %v", err)
+	}
+
+	t.Run("not synced returns error", func(t *testing.T) {
+		check := cacheSyncReadyzCheck(fakeCacheSyncWaiter{synced: false})
+		if err := check(req); err == nil {
+			t.Fatal("expected error when cache is not synced")
+		}
+	})
+
+	t.Run("synced returns nil", func(t *testing.T) {
+		check := cacheSyncReadyzCheck(fakeCacheSyncWaiter{synced: true})
+		if err := check(req); err != nil {
+			t.Fatalf("unexpected error when cache is synced: %v", err)
+		}
+	})
 }
