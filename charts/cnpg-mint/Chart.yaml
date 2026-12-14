@@ -60,4 +60,4 @@ annotations:
     - kind: removed
       description: Removed controller.watchNamespaces Helm value in favor of strict 1 operator = 1 quarantine namespace isolation
     - kind: fixed
-      description: Hardened streaming RPO log parser (>64 KiB lines), fail-closed RPO log-read error handling, assertion-first worker execution, queue fail-fast on invalid Clusters, cron suspend/2h window/long-name hashing, /readyz cache sync, and default metrics.port resolution
+      description: Hardened streaming RPO log parser (>64 KiB lines), fail-closed worker termination result parsing and early RPO log-read persistence, pgx readiness/cleanup timeouts, assertion-first worker execution, queue fail-fast on invalid Clusters, cron suspend/2h window/long-name hashing, /readyz cache sync, and default metrics.port resolution
