@@ -169,7 +169,7 @@ spec:
     assertions:
       - name: orders-non-empty
         database: orders
-        query: "SELECT EXISTS (SELECT 1 FROM orders)"
+        query: "SELECT EXISTS (SELECT 1 FROM public.orders)"
   timeouts:
     queue: 12h
     recovery: 30m
@@ -180,6 +180,13 @@ spec:
 ```bash
 kubectl apply -f policy.yaml
 ```
+
+> [!TIP]
+> **Writing fast, reliable SQL assertions:** Each assertion runs in a separate `READ ONLY` transaction as `postgres` with a `30s` `statement_timeout` against a cold post-recovery cache and must return **1 row × 1 non-null `boolean` = `true`**:
+> - Prefer `SELECT EXISTS (SELECT 1 FROM schema.table)` over `SELECT count(*) > 0` (avoids full table scans that can hit the 30s timeout on large tables).
+> - Always schema-qualify table names (`public.orders`, `app.users`) rather than relying on `search_path`.
+> - Wrap nullable expressions/aggregates with `COALESCE(..., false)` (`NULL` fails closed).
+> - Use `rpoThreshold` / `requireRPO` for backup freshness instead of unindexed `MAX(created_at)` scans.
 
 ### 3. Trigger a drill
 

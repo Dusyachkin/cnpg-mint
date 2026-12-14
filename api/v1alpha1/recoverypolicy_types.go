@@ -241,7 +241,11 @@ type SQLAssertion struct {
 	// +required
 	Database string `json:"database"`
 
-	// query must return exactly 1 row with 1 boolean column equal to true.
+	// query must return exactly 1 row with 1 non-null boolean column equal to true.
+	// Each assertion runs in its own READ ONLY transaction with a 30s statement_timeout
+	// against a cold post-recovery cache. Prefer O(1) checks such as
+	// "SELECT EXISTS (SELECT 1 FROM schema.table)" over "SELECT count(*) > 0",
+	// schema-qualify table names, and wrap aggregates with COALESCE(..., false).
 	// +kubebuilder:validation:MinLength=1
 	// +required
 	Query string `json:"query"`
