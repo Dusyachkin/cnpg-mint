@@ -4,23 +4,33 @@
 
 ## `v0.1` — Automated DR Verification (Current)
 
-- [x] Declarative `RecoveryPolicy` (cron, concurrency policy, history retention) and `RecoveryRun` state machine
+- [x] Declarative `RecoveryPolicy` (cron, concurrency policy, history retention) and `RecoveryRun` state machine (`Pending -> Queued -> Restoring -> Verifying -> CleaningUp -> Succeeded/Failed`)
 - [x] CNPG-I recovery via `plugin-barman-cloud` (`ObjectStore`) and generic CNPG-I external cluster plugins
 - [x] `cnpg-mint-worker` with `pg_amcheck --install-missing` and fail-closed read-only SQL assertions
-- [x] Measured RTO and technical RPO extracted from PostgreSQL recovery logs with threshold checks
+- [x] Measured RTO and technical RPO extracted from PostgreSQL recovery logs with fail-closed RPO/RTO threshold checks (`requireRPO`)
 - [x] Serialized queue (`--max-concurrent`), phase/total timeouts, and orphan Reaper
-- [x] Quarantine defense-in-depth: namespace-scoped RBAC, PSS `restricted`, optional default-deny `NetworkPolicy` bundle
-- [x] Cache-backed Prometheus collector, Helm OCI chart, SLSA build provenance attestations
+- [x] Single-namespace quarantine defense-in-depth: namespace-scoped RBAC, PSS `restricted`, optional default-deny `NetworkPolicy` bundle
+- [x] Cache-backed Prometheus policy + drill observability, Helm OCI chart, SLSA build provenance attestations
 
-## `v0.2` — Operational Polish & Ecosystem Integration
+## `v0.2` — DR Core Maturity & Operational UX
 
-- [ ] End-to-end DR drill test suite in Kind (CloudNativePG + object storage)
+- [ ] Kind E2E DR drill test suite (CloudNativePG + object storage)
+- [ ] Configurable `verify.statementTimeout` for read-only SQL assertions
+- [ ] Sanitized `pg_amcheck` object/relation diagnostics and worker stdout logs
+- [ ] Kubernetes `Events` emitted for key `RecoveryPolicy` and `RecoveryRun` lifecycle transitions
+- [ ] OpenShift `restricted-v2` arbitrary UID compatibility
+- [ ] Built-in DB health presets (`indisvalid`, `data_checksums`, expected extensions)
+- [ ] Rolling PITR recovery target options (rolling time offsets and older backup IDs)
+- [ ] CSI `VolumeSnapshot` recovery source and `pgBackRest` CNPG-I examples
 - [ ] Pre-built Grafana dashboard JSON alongside `PrometheusRule` alerts
-- [ ] Point-in-time recovery (PITR) target testing options (e.g., testing older backup IDs or rolling time offsets)
-- [ ] Broader CNPG-I plugin examples and validation (e.g., `pgBackRest` CNPG-I)
-- [ ] Stabilization toward `v1beta1` API
 
-## Future Exploration (`v0.3+`)
+## `v0.3` — Compliance, Audit Evidence & `v1beta1`
 
-- [ ] **Quarantine anonymization & PII gate (`DrillAndSnapshot`)**: run SQL sanitization hooks + fail-closed PII verification assertions before cutting a cold CSI `VolumeSnapshot`
-- [ ] **Safe dev/staging clones (`ClusterClone`)**: distribute golden anonymized `VolumeSnapshot`s to non-prod namespaces without touching production databases
+- [ ] Signed/immutable DR drill audit reports exported to S3
+- [ ] Webhook and notification integrations alongside Prometheus/Alertmanager
+- [ ] Stabilization and graduation of the `cnpg-mint.io` API to `v1beta1`
+
+## `v0.4+` — Quarantine Anonymization & Safe Clones (Future Exploration)
+
+- [ ] **Quarantine anonymization & PII gate (`DrillAndSnapshot`)**: SQL sanitization hooks + built-in `Sanitize` + fail-closed `PII-Gate` assertions before cutting a cold CSI `VolumeSnapshot`
+- [ ] **Safe dev/staging clones (`ClusterClone`)**: `Ephemeral` (TTL-bound CSI clones) and `StageRefresh` (blue/green staging refresh) from golden anonymized `VolumeSnapshot`s without touching production databases
