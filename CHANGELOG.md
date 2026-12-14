@@ -1,0 +1,119 @@
+# Changelog
+
+All notable changes to **cnpg-mint** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.5] - 2026-12-14
+
+> [!IMPORTANT]
+> **Upgrade Notes (`v0.1.4` -> `v0.1.5`)**
+> - Apply the updated CRDs with Server-Side Apply before upgrading the Helm release:
+>   ```bash
+>   helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.1.5 \
+>     | kubectl apply --server-side --force-conflicts -f -
+>   ```
+> - `controller.watchNamespaces` was removed from Helm chart values. Each operator deployment now watches strictly its own quarantine namespace (`.Release.Namespace` via `WATCH_NAMESPACE`).
+> - Canonical terminal success phase is now `Succeeded` (`DrillOnlySucceeded` remains accepted and prunable for existing `RecoveryRun` objects in etcd).
+
+### Security
+
+- Restricted `RecoveryPolicy` RBAC permissions to `get;list;watch` (plus `recoverypolicies/finalizers: update` and `recoverypolicies/status`), removing unused `create;delete;patch;update` privileges in both Kustomize and Helm manifests.
+- Disabled `enableSuperuserAccess` on ephemeral quarantine CloudNativePG `Cluster` resources when `spec.verify.enabled` is `false`.
+- Enforced strict single-namespace `WATCH_NAMESPACE` validation (single valid DNS-1123 namespace label; comma-separated lists rejected).
+
+### Added
+
+- `spec.verify.requireRPO` boolean field (default `false`) to fail drills closed when PostgreSQL recovery logs contain no transaction recovery timestamp on idle databases.
+- CEL `XValidation` rules on `RecoveryPolicy` and `RecoveryRun`: immutable `spec.policyRef`, `recoveryTarget` mutual exclusion and `exclusive` prerequisite, positive `spec.recovery.storageSize`, and `timeouts.total >= recovery` / `timeouts.total >= verify`.
+- Policy-level Prometheus gauges (`cnpg_mint_policy_schedule_valid`, `cnpg_mint_policy_suspended`, `cnpg_mint_policy_created_timestamp_seconds`), `CnpgMintScheduleInvalid` alert, and `CnpgMintDrillStale` coverage for active policies that have never completed a successful drill.
+- Blocking `verify` gate job (`make lint-config`, `make lint`, `make test`, CRD sync check, `helm lint`) in `.github/workflows/release.yml` prior to publishing images or charts.
+
+### Changed
+
+- Renamed the canonical terminal success phase of `RecoveryRun` to `Succeeded` while preserving read, pruning, and metrics compatibility with existing `DrillOnlySucceeded` objects.
+- Measured RPO against `RecoveryStartedAt` (`max(0, RecoveryStartedAt - RecoveryPointTime)`) instead of wall-clock post-restore completion time so large base-backup restore durations no longer inflate RPO.
+- Updated `quarantineNetworkPolicies` defaults to allow Kubernetes API server ports `[443, 6443]` and Prometheus `metricsIngress` on the resolved metrics port (retaining legacy `kubeApiServer.port` and `metricsIngressNamespaceSelector` fallbacks).
+- Aligned static Kustomize manifests (`config/default`, `dist/install.yaml`) to `cnpg-mint-quarantine` and declared container port `8443` on the manager Deployment.
+
+### Removed
+
+- `controller.watchNamespaces` Helm value in favor of strict `1 operator = 1 quarantine namespace` isolation.
+
+### Fixed
+
+- Replaced `bufio.Scanner` in `internal/rpo` with a streaming `bufio.Reader` parser (`1 MiB` line buffer cap) so log lines longer than `64 KiB` no longer abort RPO extraction.
+- Deferred CNPG `full-recovery` pod log streaming until container termination, bounded log reads (`TailLines=5000`, `LimitBytes=4MiB`), and failed closed whenever log streaming errors occur (including `full-recovery` stream/list failures when primary pod logs stream cleanly) and `rpoThreshold` or `requireRPO` is configured.
+- Executed read-only SQL assertions in `cnpg-mint-worker` before `pg_amcheck --install-missing` so extension installation cannot mutate catalog state before assertions run.
+- Failed `Queued` `RecoveryRun`s fast (`CleaningUp` / `Failed`) on `400 BadRequest` and `422 Invalid` `Cluster` admission rejections instead of blocking queue slots until `timeouts.queue`, and preserved `Cluster.CreationTimestamp` on `409 AlreadyExists` retries for accurate RTO.
+- Fixed `RecoveryPolicy` `suspend: true` transitions to advance `lastScheduledTime` without redundant status writes, bounded missed cron catch-up to a `2h` window, added controller `OwnerReference`s and cross-policy `AlreadyExists` collision guards, and hashed sanitized/long (`>49`-char) policy names in `CronRunName`.
+- Added bounded informer cache-sync checking on `/readyz` and fixed default Helm `metrics.port` (`null` -> `8443` HTTPS / `8080` HTTP) across `Deployment`, `Service`, and `NetworkPolicy`.
+
+## [0.1.4] - 2026-12-13
+
+### Security
+
+- Rebuilt `cnpg-mint-worker` as a shell-less chiseled Alpine 3.25 distroless image (~28.8 MB, 0 Trivy CVEs) and upgraded `golang.org/x/net` to `v0.65.0`.
+- Enforced strict `WATCH_NAMESPACE` validation rejecting empty or blank entries so the manager never falls back to cluster-wide watching.
+
+### Added
+
+- `policy_namespace` label on `cnpg_mint_runs_total` and `CnpgMintRunFailures` alert annotations for metric joins.
+- `.github/dependabot.yml`, `.github/workflows/security.yml`, and `depguard` rules keeping core packages CNPG-agnostic.
+
+### Changed
+
+- Switched manager logs to structured JSON by default, stripped `ManagedFields` from the informer cache, enabled `LeaderElectionReleaseOnCancel`, and pre-filtered RPO recovery logs for faster parsing.
+
+### Fixed
+
+- Eliminated duplicate cleanup `Delete` calls and logs, read verify `Job` pod termination results via uncached `APIReader`, patched finalizer additions, and handled `409` / `NotFound` quietly across reconcilers and Reaper.
+
+## [0.1.3] - 2026-12-13
+
+### Added
+
+- Support for `spec.recovery.{imagePullSecrets,tolerations,retainFailedFor}`, `spec.verify.{nodeSelector,tolerations,resources}`, sanitized failure diagnostics, `quarantineNetworkPolicies.objectStore.peers`, `metrics.serviceMonitor.honorLabels`, and opt-in `metrics.prometheusRule`.
+
+### Changed
+
+- Renamed `cnpg_mint_drill_*` collector label from `namespace` to `policy_namespace` to avoid Prometheus target label collisions.
+
+### Fixed
+
+- Captured `recoveryPointTime` during `Restoring` via `full-recovery` pod watch to avoid CNPG 1.30+ RPO collection races.
+- Patched finalizer removal and quietly requeued `409` conflicts in `CleaningUp` without `ERROR` logs or duplicate run metrics.
+- Enforced per-group serialization for non-empty `spec.concurrencyGroup` while keeping ungrouped policies parallel under `--max-concurrent`.
+
+## [0.1.2] - 2026-12-12
+
+### Added
+
+- Alpha status notice, compatibility matrix, read-only `ObjectStore` quickstart examples, and `ROADMAP.md`.
+
+### Fixed
+
+- Removed invalid `artifacthub.io/alternativeName` annotation from `Chart.yaml` so Artifact Hub indexes the chart cleanly.
+
+## [0.1.1] - 2026-12-12
+
+### Added
+
+- Artifact Hub chart annotations, `charts/cnpg-mint/README.md`, `values.schema.json`, architecture documentation, and community health files (`CONTRIBUTING.md`, `SECURITY.md`).
+
+## [0.1.0] - 2026-12-12
+
+### Added
+
+- Initial release of `cnpg-mint` and `cnpg-mint-worker`: `RecoveryPolicy` and `RecoveryRun` CRDs (`v1alpha1`), CloudNativePG `barmanObjectStore` and CNPG-I plugin recovery in quarantine, `pg_amcheck` + fail-closed read-only SQL assertions, RTO/RPO measurement, Prometheus collector, Reaper, quarantine `NetworkPolicy` bundle, and OCI Helm chart with SLSA provenance attestations.
+
+[Unreleased]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.4...v0.1.5
+[0.1.4]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.3...v0.1.4
+[0.1.3]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.2...v0.1.3
+[0.1.2]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/Dusyachkin/cnpg-mint/releases/tag/v0.1.0

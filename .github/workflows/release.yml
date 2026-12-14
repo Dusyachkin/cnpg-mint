@@ -218,7 +218,22 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
 
-          cat <<EOF > dist/release-notes.md
+          : > dist/release-notes.md
+          if [[ -f CHANGELOG.md ]]; then
+            awk -v ver="${CHART_VERSION}" '
+              $0 ~ "^## \\[" ver "\\]" { found=1; next }
+              found && /^## \[/ { exit }
+              found && /^\[[^\]]+\]: https?:\/\// { exit }
+              found { print }
+            ' CHANGELOG.md > dist/changelog-section.md
+            if [[ -s dist/changelog-section.md ]]; then
+              cat dist/changelog-section.md >> dist/release-notes.md
+              printf '\n---\n\n' >> dist/release-notes.md
+            fi
+            rm -f dist/changelog-section.md
+          fi
+
+          cat <<EOF >> dist/release-notes.md
           ### Install via Helm (OCI)
 
           \`\`\`bash

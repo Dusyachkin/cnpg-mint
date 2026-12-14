@@ -251,8 +251,8 @@ Pushing a signed SemVer tag (`vX.Y.Z`) triggers the [release workflow](.github/w
 Verify release artifacts with the GitHub CLI:
 
 ```bash
-gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint:v0.1.4 --owner Dusyachkin
-gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.4 --owner Dusyachkin
+gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint:v0.1.5 --owner Dusyachkin
+gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.5 --owner Dusyachkin
 ```
 
 </details>
