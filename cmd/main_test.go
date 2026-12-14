@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,9 +20,14 @@ const (
 
 type fakeCacheSyncWaiter struct {
 	synced bool
+	block  bool
 }
 
-func (f fakeCacheSyncWaiter) WaitForCacheSync(context.Context) bool {
+func (f fakeCacheSyncWaiter) WaitForCacheSync(ctx context.Context) bool {
+	if f.block {
+		<-ctx.Done()
+		return false
+	}
 	return f.synced
 }
 
@@ -104,6 +112,20 @@ func TestParseWatchNamespace(t *testing.T) {
 }
 
 func TestGetWatchNamespace(t *testing.T) {
+	t.Run("unset fails", func(t *testing.T) {
+		t.Setenv("WATCH_NAMESPACE", "placeholder")
+		if err := os.Unsetenv("WATCH_NAMESPACE"); err != nil {
+			t.Fatal(err)
+		}
+		_, err := getWatchNamespace()
+		if err == nil {
+			t.Fatal("expected error for unset WATCH_NAMESPACE")
+		}
+		if !strings.Contains(err.Error(), "WATCH_NAMESPACE must be set") {
+			t.Fatalf("expected error containing %q, got %q", "WATCH_NAMESPACE must be set", err.Error())
+		}
+	})
+
 	t.Run("empty fails", func(t *testing.T) {
 		t.Setenv("WATCH_NAMESPACE", "")
 		if _, err := getWatchNamespace(); err == nil {
@@ -168,15 +190,25 @@ func TestSetupCacheNamespace_StripsManagedFields(t *testing.T) {
 }
 
 func TestCacheSyncReadyzCheck(t *testing.T) {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/readyz", nil)
-	if err != nil {
-		t.Fatalf("failed to build request: %v", err)
-	}
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
 
 	t.Run("not synced returns error", func(t *testing.T) {
 		check := cacheSyncReadyzCheck(fakeCacheSyncWaiter{synced: false})
 		if err := check(req); err == nil {
 			t.Fatal("expected error when cache is not synced")
+		}
+	})
+
+	t.Run("blocking unsynced waiter times out promptly", func(t *testing.T) {
+		check := cacheSyncReadyzCheck(fakeCacheSyncWaiter{block: true})
+		start := time.Now()
+		err := check(req)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected error when cache sync blocks until timeout")
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("cacheSyncReadyzCheck took %v, expected bounded ~50ms timeout", elapsed)
 		}
 	})
 

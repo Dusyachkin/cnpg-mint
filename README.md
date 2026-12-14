@@ -213,7 +213,7 @@ kubectl -n cnpg-mint-quarantine get recoverypolicies,recoveryruns
 | `cnpg_mint_runs_total` | Counter | `policy`, `policy_namespace`, `phase`, `result` | Total completed `RecoveryRun` transitions (`succeeded` / `failed`) |
 
 > [!NOTE]
-> If PostgreSQL recovery logs contain no usable recovery timestamp, the operator skips the RPO threshold check and omits `cnpg_mint_drill_rpo_seconds`.
+> When recovery logs are read cleanly and contain no usable recovery timestamp (e.g., an idle database with no WAL transactions), the operator skips the RPO threshold check and omits `cnpg_mint_drill_rpo_seconds` unless `spec.verify.requireRPO: true` is set. Log-read errors fail closed whenever `rpoThreshold` or `requireRPO` is configured.
 
 A ready-to-use Prometheus Operator `PrometheusRule` example (alerting on failed drills, stale successful drills, repeated run failures, and invalid cron schedules) is provided in [examples/monitoring/prometheusrule.yaml](examples/monitoring/prometheusrule.yaml):
 

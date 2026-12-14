@@ -38,7 +38,7 @@ func (r *RecoveryRunReconciler) captureEarlyRecoveryPoint(
 		return false, ctrl.Result{}, nil
 	}
 
-	ts, found, _ := r.readFullRecoveryTimestamp(ctx, run.Namespace, run.Status.ClusterName)
+	ts, found, _, _ := r.readFullRecoveryTimestamp(ctx, run.Namespace, run.Status.ClusterName)
 	if !found {
 		return false, ctrl.Result{}, nil
 	}
@@ -121,19 +121,22 @@ func (r *RecoveryRunReconciler) readFallbackRecoveryTimestamp(
 	}
 
 	// 2. Check CNPG bootstrap full-recovery job pod logs (where archive recovery runs in CNPG).
-	ts, found, fullReadOK := r.readFullRecoveryTimestamp(ctx, namespace, clusterName)
+	ts, found, attemptedFull, fullReadOK := r.readFullRecoveryTimestamp(ctx, namespace, clusterName)
 	if found {
 		return ts, true, true
 	}
-	return time.Time{}, false, primaryReadOK || fullReadOK
+	if attemptedFull {
+		return time.Time{}, false, fullReadOK
+	}
+	return time.Time{}, false, primaryReadOK
 }
 
 func (r *RecoveryRunReconciler) readFullRecoveryTimestamp(
 	ctx context.Context,
 	namespace, clusterName string,
-) (time.Time, bool, bool) {
+) (time.Time, bool, bool, bool) {
 	if (r.PodLogStreamer == nil && r.KubeClient == nil) || clusterName == "" {
-		return time.Time{}, false, false
+		return time.Time{}, false, false, false
 	}
 	log := logf.FromContext(ctx)
 
@@ -143,23 +146,25 @@ func (r *RecoveryRunReconciler) readFullRecoveryTimestamp(
 		cnpgJobRoleLabel: fullRecoveryJobRole,
 	}); err != nil {
 		log.Info("Could not list full-recovery pods for RPO calculation", "cluster", clusterName, "error", err.Error())
-		return time.Time{}, false, false
+		return time.Time{}, false, true, false
 	}
+	attempted := false
 	anyReadOK := false
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if !isFullRecoveryPodTerminated(pod) {
 			continue
 		}
+		attempted = true
 		ts, found, readOK := r.parsePodRecoveryTimestamp(ctx, namespace, pod.Name, fullRecoveryJobRole)
 		if readOK {
 			anyReadOK = true
 		}
 		if found {
-			return ts, true, true
+			return ts, true, true, true
 		}
 	}
-	return time.Time{}, false, anyReadOK
+	return time.Time{}, false, attempted, anyReadOK
 }
 
 func isFullRecoveryPodTerminated(pod *corev1.Pod) bool {

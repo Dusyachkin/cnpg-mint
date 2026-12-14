@@ -887,7 +887,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 				Containers: []corev1.Container{
 					{
 						Name:  fullRecoveryJobRole,
-						Image: "ghcr.io/cloudnative-pg/postgresql:16",
+						Image: testPostgresImage,
 					},
 				},
 			},
@@ -997,7 +997,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 				Containers: []corev1.Container{
 					{
 						Name:  fullRecoveryJobRole,
-						Image: "ghcr.io/cloudnative-pg/postgresql:16",
+						Image: testPostgresImage,
 					},
 				},
 			},
@@ -2515,6 +2515,103 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(runLogErr.Status.Drill.Passed).To(BeFalse())
 		Expect(runLogErr.Status.Drill.Message).To(ContainSubstring(logReadFailedMsg))
 		Expect(meta.IsStatusConditionFalse(runLogErr.Status.Conditions, conditionRPOLogRead)).To(BeTrue())
+	})
+
+	It("does not let a clean primary pod log mask a failed terminated full-recovery pod log read", func() {
+		ns := createTestNamespace("run-rpo-full-err")
+		policy := newTestPolicy(ns, "rpo-full-err-db", "0 3 * * *")
+		policy.Spec.Verify.Enabled = new(false)
+		policy.Spec.Verify.RPOThreshold = &metav1.Duration{Duration: time.Hour}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		startTime := time.Date(2026, 6, 1, 3, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "rpo-full-err-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: startTime}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		cluster.Status.Phase = cnpgv1.PhaseHealthy
+		Expect(k8sClient.Status().Update(ctx, cluster)).To(Succeed())
+
+		recoveryPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterName + "-1-full-recovery-err1",
+				Namespace: ns,
+				Labels: map[string]string{
+					cnpgClusterLabel: clusterName,
+					cnpgJobRoleLabel: fullRecoveryJobRole,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{
+					{
+						Name:  fullRecoveryJobRole,
+						Image: testPostgresImage,
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, recoveryPod)).To(Succeed())
+		recoveryPod.Status.Phase = corev1.PodSucceeded
+		Expect(k8sClient.Status().Update(ctx, recoveryPod)).To(Succeed())
+
+		primaryPodName := naming.PrimaryPodName(clusterName)
+		var streamCalls []string
+		now := startTime.Add(time.Minute)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+			PodLogStreamer: func(_ context.Context, _, podName, containerName string) (io.ReadCloser, error) {
+				streamCalls = append(streamCalls, podName+"/"+containerName)
+				if podName == primaryPodName && containerName == postgresContainer {
+					return io.NopCloser(strings.NewReader(`{"record":{"message":"database system is ready to accept connections"}}` + "\n")), nil
+				}
+				if podName == recoveryPod.Name && containerName == fullRecoveryJobRole {
+					return nil, errors.New("full-recovery log stream failed")
+				}
+				return nil, apierrors.NewNotFound(corev1.Resource("pods"), podName)
+			},
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(streamCalls).To(ContainElement(primaryPodName + "/" + postgresContainer))
+		Expect(streamCalls).To(ContainElement(recoveryPod.Name + "/" + fullRecoveryJobRole))
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseFailed))
+		Expect(run.Status.Drill).NotTo(BeNil())
+		Expect(run.Status.Drill.RPOSeconds).To(BeNil())
+		Expect(run.Status.Drill.Passed).To(BeFalse())
+		Expect(run.Status.Drill.Message).To(ContainSubstring("RPO could not be verified: failed to read PostgreSQL recovery logs"))
+		cond := meta.FindStatusCondition(run.Status.Conditions, conditionRPOLogRead)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal("LogReadFailed"))
 	})
 })
 

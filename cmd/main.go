@@ -91,7 +91,9 @@ type cacheSyncWaiter interface {
 
 func cacheSyncReadyzCheck(w cacheSyncWaiter) healthz.Checker {
 	return func(req *http.Request) error {
-		if !w.WaitForCacheSync(req.Context()) {
+		ctx, cancel := context.WithTimeout(req.Context(), 50*time.Millisecond)
+		defer cancel()
+		if !w.WaitForCacheSync(ctx) {
 			return fmt.Errorf("informer cache not synced")
 		}
 		return nil

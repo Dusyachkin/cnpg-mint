@@ -70,8 +70,8 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 # The default e2e setup uses Kind and builds/loads the Manager Docker image locally.
 # kubectl kuberc is disabled by default for test isolation; enable with:
 # - KUBECTL_KUBERC=true
-# CertManager is installed by default; skip with:
-# - CERT_MANAGER_INSTALL_SKIP=true
+# CertManager is skipped by default; install with:
+# - CERT_MANAGER_INSTALL=true
 KIND_CLUSTER ?= cnpg-mint-test-e2e
 
 .PHONY: setup-test-e2e
