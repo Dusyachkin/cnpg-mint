@@ -7,22 +7,29 @@ import (
 )
 
 // RecoveryRunPhase represents the lifecycle state of a RecoveryRun.
-// +kubebuilder:validation:Enum="";Pending;Queued;Restoring;Verifying;CleaningUp;DrillOnlySucceeded;Failed
+// +kubebuilder:validation:Enum="";Pending;Queued;Restoring;Verifying;CleaningUp;Succeeded;DrillOnlySucceeded;Failed
 type RecoveryRunPhase string
 
 const (
-	RecoveryRunPhasePending            RecoveryRunPhase = "Pending"
-	RecoveryRunPhaseQueued             RecoveryRunPhase = "Queued"
-	RecoveryRunPhaseRestoring          RecoveryRunPhase = "Restoring"
-	RecoveryRunPhaseVerifying          RecoveryRunPhase = "Verifying"
-	RecoveryRunPhaseCleaningUp         RecoveryRunPhase = "CleaningUp"
+	RecoveryRunPhasePending    RecoveryRunPhase = "Pending"
+	RecoveryRunPhaseQueued     RecoveryRunPhase = "Queued"
+	RecoveryRunPhaseRestoring  RecoveryRunPhase = "Restoring"
+	RecoveryRunPhaseVerifying  RecoveryRunPhase = "Verifying"
+	RecoveryRunPhaseCleaningUp RecoveryRunPhase = "CleaningUp"
+	RecoveryRunPhaseSucceeded  RecoveryRunPhase = "Succeeded"
+	// RecoveryRunPhaseDrillOnlySucceeded is deprecated and retained for read-compatibility with v0.1.0-v0.1.4 RecoveryRun status objects.
 	RecoveryRunPhaseDrillOnlySucceeded RecoveryRunPhase = "DrillOnlySucceeded"
 	RecoveryRunPhaseFailed             RecoveryRunPhase = "Failed"
 )
 
+// IsSucceeded reports whether the RecoveryRun reached a successful terminal phase.
+func (p RecoveryRunPhase) IsSucceeded() bool {
+	return p == RecoveryRunPhaseSucceeded || p == RecoveryRunPhaseDrillOnlySucceeded
+}
+
 // IsTerminal reports whether the RecoveryRun has reached a final state.
 func (p RecoveryRunPhase) IsTerminal() bool {
-	return p == RecoveryRunPhaseDrillOnlySucceeded || p == RecoveryRunPhaseFailed
+	return p.IsSucceeded() || p == RecoveryRunPhaseFailed
 }
 
 // IsExecuting reports whether the RecoveryRun currently holds a concurrency execution slot.
@@ -32,6 +39,7 @@ func (p RecoveryRunPhase) IsExecuting() bool {
 
 // RecoveryRunSpec defines the desired state of RecoveryRun.
 // +kubebuilder:validation:XValidation:rule="has(self.policyRef.name) && size(self.policyRef.name) > 0",message="policyRef.name must not be empty"
+// +kubebuilder:validation:XValidation:rule="self.policyRef == oldSelf.policyRef",message="policyRef is immutable"
 type RecoveryRunSpec struct {
 	// policyRef references the RecoveryPolicy in the same namespace.
 	// +required
@@ -116,7 +124,7 @@ type RecoveryRunStatus struct {
 	Drill *DrillStatus `json:"drill,omitempty"`
 
 	// terminalPhase records the target terminal phase while CleaningUp runs.
-	// +kubebuilder:validation:Enum="";DrillOnlySucceeded;Failed
+	// +kubebuilder:validation:Enum="";Succeeded;DrillOnlySucceeded;Failed
 	// +optional
 	TerminalPhase RecoveryRunPhase `json:"terminalPhase,omitempty"`
 

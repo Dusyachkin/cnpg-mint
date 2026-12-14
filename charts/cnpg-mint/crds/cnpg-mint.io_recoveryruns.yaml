@@ -80,6 +80,8 @@ spec:
             x-kubernetes-validations:
             - message: policyRef.name must not be empty
               rule: has(self.policyRef.name) && size(self.policyRef.name) > 0
+            - message: policyRef is immutable
+              rule: self.policyRef == oldSelf.policyRef
           status:
             description: status defines the observed state of RecoveryRun
             properties:
@@ -206,6 +208,7 @@ spec:
                 - Restoring
                 - Verifying
                 - CleaningUp
+                - Succeeded
                 - DrillOnlySucceeded
                 - Failed
                 type: string
@@ -247,6 +250,7 @@ spec:
                 - Restoring
                 - Verifying
                 - CleaningUp
+                - Succeeded
                 - DrillOnlySucceeded
                 - Failed
                 type: string

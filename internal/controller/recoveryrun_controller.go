@@ -113,7 +113,7 @@ func (r *RecoveryRunReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return r.reconcileVerifying(ctx, &run, now)
 	case v1alpha1.RecoveryRunPhaseCleaningUp:
 		return r.reconcileCleaningUp(ctx, &run, now)
-	case v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, v1alpha1.RecoveryRunPhaseFailed:
+	case v1alpha1.RecoveryRunPhaseSucceeded, v1alpha1.RecoveryRunPhaseDrillOnlySucceeded, v1alpha1.RecoveryRunPhaseFailed:
 		return ctrl.Result{}, nil
 	default:
 		return r.transitionToCleaningUp(ctx, &run, v1alpha1.RecoveryRunPhaseFailed,

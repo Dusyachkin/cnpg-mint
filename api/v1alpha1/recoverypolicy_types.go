@@ -77,6 +77,8 @@ type CNPGPluginSource struct {
 }
 
 // RecoveryTargetSpec defines optional Point-In-Time Recovery (PITR) targets.
+// +kubebuilder:validation:XValidation:rule="(has(self.targetTime) && size(self.targetTime) > 0 ? 1 : 0) + (has(self.targetLSN) && size(self.targetLSN) > 0 ? 1 : 0) + (has(self.targetName) && size(self.targetName) > 0 ? 1 : 0) + (has(self.targetXID) && size(self.targetXID) > 0 ? 1 : 0) <= 1",message="at most one of targetTime, targetLSN, targetName, or targetXID may be specified"
+// +kubebuilder:validation:XValidation:rule="!has(self.exclusive) || !self.exclusive || (has(self.targetTime) && size(self.targetTime) > 0) || (has(self.targetLSN) && size(self.targetLSN) > 0) || (has(self.targetXID) && size(self.targetXID) > 0)",message="exclusive requires targetTime, targetLSN, or targetXID"
 type RecoveryTargetSpec struct {
 	// backupID specifies an explicit backup ID to recover from.
 	// +optional
@@ -156,6 +158,7 @@ type RecoverySpec struct {
 	ImageName string `json:"imageName"`
 
 	// storageSize is the PVC size for PGDATA in the quarantine Cluster.
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self > 0 : quantity(self).isGreaterThan(quantity('0'))",message="storageSize must be greater than zero"
 	// +required
 	StorageSize resource.Quantity `json:"storageSize"`
 
@@ -261,6 +264,12 @@ type VerifySpec struct {
 	// +optional
 	RPOThreshold *metav1.Duration `json:"rpoThreshold,omitempty"`
 
+	// requireRPO fails verification when no recoveryPointTime can be extracted from recovery logs
+	// (e.g. quiet databases with no WAL activity after base backup).
+	// +kubebuilder:default=false
+	// +optional
+	RequireRPO bool `json:"requireRPO,omitempty"`
+
 	// amcheck configures pg_amcheck index/heap verification.
 	// +kubebuilder:default={}
 	// +optional
@@ -313,6 +322,7 @@ func (v VerifySpec) GetAmcheckJobs() int32 {
 }
 
 // TimeoutsSpec defines per-phase and total execution timeouts for a RecoveryRun.
+// +kubebuilder:validation:XValidation:rule="(!has(self.total) || !has(self.recovery) || duration(self.total) >= duration(self.recovery)) && (!has(self.total) || !has(self.verify) || duration(self.total) >= duration(self.verify))",message="total timeout must be greater than or equal to recovery and verify timeouts"
 type TimeoutsSpec struct {
 	// queue is the maximum time a RecoveryRun may wait in Queued state (excluded from total).
 	// +kubebuilder:default="12h"

@@ -394,6 +394,7 @@ var _ = Describe("RecoveryRun Controller", func() {
 		policy.Spec.Timeouts = v1alpha1.TimeoutsSpec{
 			Queue:    &metav1.Duration{Duration: 2 * time.Hour},
 			Recovery: &metav1.Duration{Duration: 10 * time.Minute},
+			Verify:   &metav1.Duration{Duration: 5 * time.Minute},
 			Total:    &metav1.Duration{Duration: 10 * time.Minute},
 		}
 		Expect(k8sClient.Create(ctx, policy)).To(Succeed())

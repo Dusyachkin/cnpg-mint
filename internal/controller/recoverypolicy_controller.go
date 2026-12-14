@@ -333,7 +333,7 @@ func (r *RecoveryPolicyReconciler) pruneHistory(
 			continue
 		}
 		switch run.Status.Phase {
-		case v1alpha1.RecoveryRunPhaseDrillOnlySucceeded:
+		case v1alpha1.RecoveryRunPhaseSucceeded, v1alpha1.RecoveryRunPhaseDrillOnlySucceeded:
 			succeeded = append(succeeded, run)
 		case v1alpha1.RecoveryRunPhaseFailed:
 			if run.Status.RetainUntil != nil && now.Before(run.Status.RetainUntil.Time) {
