@@ -412,7 +412,10 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 		return ctrl.Result{RequeueAfter: activePollInterval}, nil
 	}
 
-	workerRes := r.readVerifyWorkerResult(ctx, run.Namespace, jobName, run.Name, jobComplete)
+	workerRes, err := r.readVerifyWorkerResult(ctx, run.Namespace, jobName, run.Name, jobComplete)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	if jobFailed {
 		workerRes.Passed = false
 		if workerRes.Message == genericVerifyFailureMsg {

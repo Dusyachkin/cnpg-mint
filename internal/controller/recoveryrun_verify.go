@@ -12,7 +12,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
-	"github.com/Dusyachkin/cnpg-mint/internal/cnpg"
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 	"github.com/Dusyachkin/cnpg-mint/internal/worker"
 )
@@ -21,13 +20,18 @@ func (r *RecoveryRunReconciler) readVerifyWorkerResult(
 	ctx context.Context,
 	namespace, jobName, runName string,
 	jobComplete bool,
-) worker.Result {
+) (worker.Result, error) {
 	var pods corev1.PodList
-	if err := r.reader().List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{jobNameLabel: jobName}); err == nil && len(pods.Items) == 0 {
-		_ = r.reader().List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{
-			naming.LabelRun: runName,
-			cnpg.LabelRole:  "verify",
-		})
+	if err := r.reader().List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{jobNameLabel: jobName}); err != nil {
+		return worker.Result{}, err
+	}
+	if len(pods.Items) == 0 {
+		if err := r.reader().List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{
+			naming.LabelRun:  runName,
+			naming.LabelRole: "verify",
+		}); err != nil {
+			return worker.Result{}, err
+		}
 	}
 
 	var termMsg string
@@ -53,22 +57,30 @@ func (r *RecoveryRunReconciler) readVerifyWorkerResult(
 	if termMsg != "" {
 		var res worker.Result
 		if err := json.Unmarshal([]byte(termMsg), &res); err == nil {
-			return res
+			return res, nil
+		}
+		if jobComplete {
+			return worker.Result{
+				Passed:           false,
+				AmcheckPassed:    false,
+				AssertionsPassed: false,
+				Message:          "Verification worker wrote invalid JSON termination result",
+			}, nil
 		}
 	}
 
 	if jobComplete {
 		return worker.Result{
-			Passed:           true,
-			AmcheckPassed:    true,
-			AssertionsPassed: true,
-			Message:          "Verification Job completed",
-		}
+			Passed:           false,
+			AmcheckPassed:    false,
+			AssertionsPassed: false,
+			Message:          "Verification worker exited without valid JSON termination result",
+		}, nil
 	}
 	return worker.Result{
 		Passed:  false,
 		Message: genericVerifyFailureMsg,
-	}
+	}, nil
 }
 
 func formatVerifyMessage(overallPassed bool, workerRes worker.Result, threshPassed bool, threshMsg string) string {

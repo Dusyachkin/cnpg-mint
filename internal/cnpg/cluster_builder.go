@@ -17,13 +17,6 @@ const (
 	// BarmanCloudPluginName is the CNPG-I plugin name for barman-cloud object stores.
 	BarmanCloudPluginName = "barman-cloud.cloudnative-pg.io"
 
-	// LabelPolicy identifies the RecoveryPolicy that owns a quarantine resource.
-	LabelPolicy = naming.LabelPolicy
-	// LabelRun identifies the RecoveryRun that owns a quarantine resource.
-	LabelRun = naming.LabelRun
-	// LabelRole identifies the role of a quarantine workload (e.g. verify).
-	LabelRole = naming.LabelRole
-
 	originExternalClusterName = "origin"
 )
 
@@ -103,8 +96,8 @@ func BuildQuarantineCluster(
 			Name:      clusterName,
 			Namespace: run.Namespace,
 			Labels: map[string]string{
-				LabelPolicy: policy.Name,
-				LabelRun:    run.Name,
+				naming.LabelPolicy: policy.Name,
+				naming.LabelRun:    run.Name,
 			},
 		},
 		Spec: cnpgv1.ClusterSpec{

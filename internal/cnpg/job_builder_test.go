@@ -139,8 +139,8 @@ func assertVerifyContainerSecurityContext(t *testing.T, c corev1.Container, work
 	if c.SecurityContext.Capabilities == nil || !reflect.DeepEqual(c.SecurityContext.Capabilities.Drop, []corev1.Capability{"ALL"}) {
 		t.Errorf("Capabilities = %+v, want Drop=[ALL]", c.SecurityContext.Capabilities)
 	}
-	if c.TerminationMessagePath != TerminationLogPath {
-		t.Errorf("TerminationMessagePath = %q, want %q", c.TerminationMessagePath, TerminationLogPath)
+	if c.TerminationMessagePath != worker.DefaultTerminationLogPath {
+		t.Errorf("TerminationMessagePath = %q, want %q", c.TerminationMessagePath, worker.DefaultTerminationLogPath)
 	}
 	if c.TerminationMessagePolicy != corev1.TerminationMessageReadFile {
 		t.Errorf("TerminationMessagePolicy = %q, want File", c.TerminationMessagePolicy)
@@ -222,13 +222,13 @@ func assertVerifyJobEnv(t *testing.T, c corev1.Container, clusterName string) {
 	assertEnvVal("PGSSLMODE", "verify-ca")
 	assertEnvVal("PGSSLROOTCERT", "/certs/ca.crt")
 
-	cfgEnv, ok := envByName[VerifyConfigEnv]
+	cfgEnv, ok := envByName[worker.EnvVerifyConfig]
 	if !ok {
-		t.Fatalf("missing env var %q", VerifyConfigEnv)
+		t.Fatalf("missing env var %q", worker.EnvVerifyConfig)
 	}
 	var gotCfg worker.Config
 	if err := json.Unmarshal([]byte(cfgEnv.Value), &gotCfg); err != nil {
-		t.Fatalf("failed to unmarshal %s: %v", VerifyConfigEnv, err)
+		t.Fatalf("failed to unmarshal %s: %v", worker.EnvVerifyConfig, err)
 	}
 	wantCfg := worker.Config{
 		Amcheck: worker.AmcheckConfig{
@@ -261,7 +261,7 @@ func TestBuildVerifyJob_Defaults(t *testing.T) {
 
 	var cfgJSON string
 	for _, e := range job.Spec.Template.Spec.Containers[0].Env {
-		if e.Name == VerifyConfigEnv {
+		if e.Name == worker.EnvVerifyConfig {
 			cfgJSON = e.Value
 			break
 		}

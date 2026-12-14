@@ -13,15 +13,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 	"github.com/Dusyachkin/cnpg-mint/internal/worker"
 )
 
 const (
-	// VerifyConfigEnv is the environment variable carrying the JSON-encoded worker.Config.
-	VerifyConfigEnv = worker.EnvVerifyConfig
-	// TerminationLogPath is the container path where the verify worker writes its structured result.
-	TerminationLogPath = worker.DefaultTerminationLogPath
-
 	verifyWorkerUID      = int64(65532)
 	verifyRoleLabelValue = "verify"
 	verifyContainerName  = "verify"
@@ -71,14 +67,14 @@ func BuildVerifyJob(
 	caSecretName := clusterName + cnpgv1.DefaultServerCaSecretSuffix
 
 	jobLabels := map[string]string{
-		LabelPolicy: policy.Name,
-		LabelRun:    run.Name,
-		LabelRole:   verifyRoleLabelValue,
+		naming.LabelPolicy: policy.Name,
+		naming.LabelRun:    run.Name,
+		naming.LabelRole:   verifyRoleLabelValue,
 	}
 	podLabels := map[string]string{
-		LabelPolicy: policy.Name,
-		LabelRun:    run.Name,
-		LabelRole:   verifyRoleLabelValue,
+		naming.LabelPolicy: policy.Name,
+		naming.LabelRun:    run.Name,
+		naming.LabelRole:   verifyRoleLabelValue,
 	}
 
 	nodeSelector := resolveVerifyNodeSelector(policy.Spec.Verify.NodeSelector, policy.Spec.Recovery.NodeSelector)
@@ -168,7 +164,7 @@ func BuildVerifyJob(
 									Value: "/certs/ca.crt",
 								},
 								{
-									Name:  VerifyConfigEnv,
+									Name:  worker.EnvVerifyConfig,
 									Value: string(cfgJSON),
 								},
 							},
@@ -183,7 +179,7 @@ func BuildVerifyJob(
 									ReadOnly:  true,
 								},
 							},
-							TerminationMessagePath:   TerminationLogPath,
+							TerminationMessagePath:   worker.DefaultTerminationLogPath,
 							TerminationMessagePolicy: corev1.TerminationMessageReadFile,
 						},
 					},

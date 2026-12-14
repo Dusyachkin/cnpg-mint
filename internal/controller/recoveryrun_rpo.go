@@ -34,20 +34,33 @@ func (r *RecoveryRunReconciler) captureEarlyRecoveryPoint(
 	run *v1alpha1.RecoveryRun,
 	clusterHealthy bool,
 ) (bool, ctrl.Result, error) {
-	if run.Status.RecoveryPointTime != nil && !run.Status.RecoveryPointTime.IsZero() {
+	if (run.Status.RecoveryPointTime != nil && !run.Status.RecoveryPointTime.IsZero()) ||
+		meta.IsStatusConditionTrue(run.Status.Conditions, conditionRPOLogRead) {
 		return false, ctrl.Result{}, nil
 	}
 
-	ts, found, _, _ := r.readFullRecoveryTimestamp(ctx, run.Namespace, run.Status.ClusterName)
-	if !found {
+	ts, found, attempted, readOK := r.readFullRecoveryTimestamp(ctx, run.Namespace, run.Status.ClusterName)
+	if !attempted {
 		return false, ctrl.Result{}, nil
 	}
 
-	tsUTC := ts.UTC()
-	run.Status.RecoveryPointTime = &metav1.Time{Time: tsUTC}
-	log := logf.FromContext(ctx)
-	log.Info("Captured recovery point timestamp from full-recovery Pod",
-		"run", run.Name, "cluster", run.Status.ClusterName, "recoveryPointTime", tsUTC.Format(time.RFC3339))
+	switch {
+	case found:
+		tsUTC := ts.UTC()
+		run.Status.RecoveryPointTime = &metav1.Time{Time: tsUTC}
+		setRPOLogReadCondition(run, false)
+		log := logf.FromContext(ctx)
+		log.Info("Captured recovery point timestamp from full-recovery Pod",
+			"run", run.Name, "cluster", run.Status.ClusterName, "recoveryPointTime", tsUTC.Format(time.RFC3339))
+	case readOK:
+		setRPOLogReadCondition(run, false)
+	default:
+		alreadyFalse := meta.IsStatusConditionFalse(run.Status.Conditions, conditionRPOLogRead)
+		setRPOLogReadCondition(run, true)
+		if alreadyFalse {
+			return false, ctrl.Result{}, nil
+		}
+	}
 
 	if clusterHealthy {
 		return false, ctrl.Result{}, nil
@@ -67,6 +80,9 @@ func (r *RecoveryRunReconciler) resolveRPOSeconds(
 	run *v1alpha1.RecoveryRun,
 	recoveryStart time.Time,
 ) (*int64, bool) {
+	wasEarlyFalse := meta.IsStatusConditionFalse(run.Status.Conditions, conditionRPOLogRead)
+	wasEarlyTrue := meta.IsStatusConditionTrue(run.Status.Conditions, conditionRPOLogRead)
+
 	if run.Status.RecoveryPointTime != nil && !run.Status.RecoveryPointTime.IsZero() {
 		rpoSec := max(int64(0), int64(recoveryStart.Sub(run.Status.RecoveryPointTime.UTC()).Seconds()))
 		return &rpoSec, false
@@ -76,14 +92,35 @@ func (r *RecoveryRunReconciler) resolveRPOSeconds(
 		return nil, false
 	}
 
-	ts, found, readOK := r.readFallbackRecoveryTimestamp(ctx, run.Namespace, run.Status.ClusterName)
+	// 1. Check primary pod logs first.
+	ts, found, primaryReadOK := r.parsePodRecoveryTimestamp(ctx, run.Namespace, naming.PrimaryPodName(run.Status.ClusterName), postgresContainer)
 	if found {
 		tsUTC := ts.UTC()
 		run.Status.RecoveryPointTime = &metav1.Time{Time: tsUTC}
 		rpoSec := max(int64(0), int64(recoveryStart.Sub(tsUTC).Seconds()))
 		return &rpoSec, false
 	}
-	return nil, !readOK
+
+	// 2. Check CNPG bootstrap full-recovery job pod logs (where archive recovery runs in CNPG).
+	ts, found, attemptedFull, fullReadOK := r.readFullRecoveryTimestamp(ctx, run.Namespace, run.Status.ClusterName)
+	if found {
+		tsUTC := ts.UTC()
+		run.Status.RecoveryPointTime = &metav1.Time{Time: tsUTC}
+		rpoSec := max(int64(0), int64(recoveryStart.Sub(tsUTC).Seconds()))
+		return &rpoSec, false
+	}
+	if attemptedFull {
+		return nil, !fullReadOK
+	}
+
+	// No terminated full-recovery pods remain at PhaseHealthy; preserve the early read outcome.
+	if wasEarlyFalse {
+		return nil, true
+	}
+	if wasEarlyTrue {
+		return nil, false
+	}
+	return nil, !primaryReadOK
 }
 
 func setRPOLogReadCondition(run *v1alpha1.RecoveryRun, logReadFailed bool) {
@@ -104,31 +141,6 @@ func setRPOLogReadCondition(run *v1alpha1.RecoveryRun, logReadFailed bool) {
 		Reason:             "LogReadSucceeded",
 		Message:            "Recovery logs read cleanly or RPO not applicable",
 	})
-}
-
-func (r *RecoveryRunReconciler) readFallbackRecoveryTimestamp(
-	ctx context.Context,
-	namespace, clusterName string,
-) (time.Time, bool, bool) {
-	if (r.PodLogStreamer == nil && r.KubeClient == nil) || clusterName == "" {
-		return time.Time{}, false, false
-	}
-
-	// 1. Check primary pod logs first.
-	ts, found, primaryReadOK := r.parsePodRecoveryTimestamp(ctx, namespace, naming.PrimaryPodName(clusterName), postgresContainer)
-	if found {
-		return ts, true, true
-	}
-
-	// 2. Check CNPG bootstrap full-recovery job pod logs (where archive recovery runs in CNPG).
-	ts, found, attemptedFull, fullReadOK := r.readFullRecoveryTimestamp(ctx, namespace, clusterName)
-	if found {
-		return ts, true, true
-	}
-	if attemptedFull {
-		return time.Time{}, false, fullReadOK
-	}
-	return time.Time{}, false, primaryReadOK
 }
 
 func (r *RecoveryRunReconciler) readFullRecoveryTimestamp(
@@ -247,7 +259,7 @@ func fullRecoveryPodPredicate() predicate.Predicate {
 			return isTerminatedActiveFullRecoveryPod(e.Object)
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			return isTerminatedActiveFullRecoveryPod(e.ObjectNew)
+			return !isTerminatedActiveFullRecoveryPod(e.ObjectOld) && isTerminatedActiveFullRecoveryPod(e.ObjectNew)
 		},
 		DeleteFunc: func(_ event.DeleteEvent) bool {
 			return false
@@ -286,6 +298,9 @@ func (r *RecoveryRunReconciler) mapFullRecoveryPodToRun(ctx context.Context, obj
 			continue
 		}
 		if item.Status.RecoveryPointTime != nil && !item.Status.RecoveryPointTime.IsZero() {
+			continue
+		}
+		if meta.IsStatusConditionTrue(item.Status.Conditions, conditionRPOLogRead) {
 			continue
 		}
 		reqs = append(reqs, reconcile.Request{

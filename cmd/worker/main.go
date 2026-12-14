@@ -13,18 +13,23 @@ import (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
+	code := run(ctx, worker.DefaultTerminationLogPath)
+	stop()
+	os.Exit(code)
+}
 
+func run(ctx context.Context, termLogPath string) int {
 	res := execute(ctx)
 
-	if err := worker.WriteTerminationResult(worker.DefaultTerminationLogPath, res); err != nil {
+	if err := worker.WriteTerminationResult(termLogPath, res); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to write termination log: %v\n", err)
+		return 1
 	}
 
 	if res.Passed {
-		os.Exit(0)
+		return 0
 	}
-	os.Exit(1)
+	return 1
 }
 
 func execute(ctx context.Context) worker.Result {
