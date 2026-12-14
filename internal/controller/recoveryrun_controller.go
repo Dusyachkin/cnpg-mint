@@ -10,6 +10,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -307,7 +308,8 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 	}
 
 	rtoSeconds := max(int64(0), int64(now.Sub(recoveryStart).Seconds()))
-	rpoSeconds := r.resolveRPOSeconds(ctx, run, now)
+	rpoSeconds, rpoLogReadFailed := r.resolveRPOSeconds(ctx, run, recoveryStart)
+	setRPOLogReadCondition(run, rpoLogReadFailed)
 
 	run.Status.RecoveryCompletedAt = &metav1.Time{Time: now}
 	run.Status.Drill = &v1alpha1.DrillStatus{
@@ -316,7 +318,7 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 	}
 
 	if !policy.Spec.Verify.IsEnabled() {
-		passed, msg := checkThresholds(policy.Spec.Verify, rtoSeconds, rpoSeconds)
+		passed, msg := checkThresholds(policy.Spec.Verify, rtoSeconds, rpoSeconds, rpoLogReadFailed)
 		if passed {
 			msg = "Recovery succeeded (verification disabled)"
 		}
@@ -429,7 +431,8 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 	if run.Status.Drill.RTOSeconds != nil {
 		rtoSec = *run.Status.Drill.RTOSeconds
 	}
-	threshPassed, threshMsg := checkThresholds(policy.Spec.Verify, rtoSec, run.Status.Drill.RPOSeconds)
+	rpoLogReadFailed := meta.IsStatusConditionFalse(run.Status.Conditions, conditionRPOLogRead)
+	threshPassed, threshMsg := checkThresholds(policy.Spec.Verify, rtoSec, run.Status.Drill.RPOSeconds, rpoLogReadFailed)
 
 	overallPassed := workerRes.Passed && threshPassed
 	msg := naming.TruncateUTF8(formatVerifyMessage(overallPassed, workerRes, threshPassed, threshMsg), maxStatusMsgBytes)

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"regexp"
 	"strings"
@@ -60,8 +61,8 @@ func ParseRecoveryTimestamp(logs io.Reader) (time.Time, bool, error) {
 		return time.Time{}, false, nil
 	}
 
-	scanner := bufio.NewScanner(logs)
-	scanner.Buffer(make([]byte, initialScannerBufSize), maxScannerBufSize)
+	reader := bufio.NewReaderSize(logs, initialScannerBufSize)
+	var overflowBuf []byte
 
 	var (
 		primaryTS     time.Time
@@ -70,45 +71,26 @@ func ParseRecoveryTimestamp(logs io.Reader) (time.Time, bool, error) {
 		fallbackFound bool
 	)
 
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+	for {
+		line, nextOverflow, eof, err := readBoundedLine(reader, overflowBuf)
+		overflowBuf = nextOverflow
+		if err != nil {
+			return time.Time{}, false, err
 		}
-
-		hasLastTx := bytes.Contains(line, lastTxMarker)
-		hasStopping := bytes.Contains(line, recoveryStoppingMarker)
-		if !hasLastTx && !hasStopping {
-			continue
-		}
-
-		msg := extractMessage(line)
-		if msg == "" {
-			continue
-		}
-
-		if hasLastTx {
-			if m := lastTxRe.FindStringSubmatch(msg); len(m) == 2 {
-				if ts, ok := parsePGTimestamp(m[1]); ok {
+		if len(line) > 0 {
+			if ts, isPrimary, ok := matchRecoveryLine(line); ok {
+				if isPrimary {
 					primaryTS = ts
 					primaryFound = true
-					continue
-				}
-			}
-		}
-
-		if hasStopping {
-			if m := recoveryStoppingRe.FindStringSubmatch(msg); len(m) == 2 {
-				if ts, ok := parsePGTimestamp(m[1]); ok {
+				} else {
 					fallbackTS = ts
 					fallbackFound = true
 				}
 			}
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return time.Time{}, false, err
+		if eof {
+			break
+		}
 	}
 
 	if primaryFound {
@@ -118,6 +100,63 @@ func ParseRecoveryTimestamp(logs io.Reader) (time.Time, bool, error) {
 		return fallbackTS, true, nil
 	}
 	return time.Time{}, false, nil
+}
+
+func matchRecoveryLine(line []byte) (ts time.Time, isPrimary, ok bool) {
+	hasLastTx := bytes.Contains(line, lastTxMarker)
+	hasStopping := bytes.Contains(line, recoveryStoppingMarker)
+	if !hasLastTx && !hasStopping {
+		return time.Time{}, false, false
+	}
+
+	msg := extractMessage(line)
+	if msg == "" {
+		return time.Time{}, false, false
+	}
+
+	if hasLastTx {
+		if m := lastTxRe.FindStringSubmatch(msg); len(m) == 2 {
+			if ts, ok := parsePGTimestamp(m[1]); ok {
+				return ts, true, true
+			}
+		}
+	}
+
+	if hasStopping {
+		if m := recoveryStoppingRe.FindStringSubmatch(msg); len(m) == 2 {
+			if ts, ok := parsePGTimestamp(m[1]); ok {
+				return ts, false, true
+			}
+		}
+	}
+
+	return time.Time{}, false, false
+}
+
+func readBoundedLine(reader *bufio.Reader, overflowBuf []byte) ([]byte, []byte, bool, error) {
+	frag, err := reader.ReadSlice('\n')
+	var line []byte
+	if errors.Is(err, bufio.ErrBufferFull) {
+		overflowBuf = append(overflowBuf[:0], frag...)
+		for errors.Is(err, bufio.ErrBufferFull) {
+			frag, err = reader.ReadSlice('\n')
+			if len(overflowBuf) < maxScannerBufSize {
+				remaining := maxScannerBufSize - len(overflowBuf)
+				overflowBuf = append(overflowBuf, frag[:min(len(frag), remaining)]...)
+			}
+		}
+		line = overflowBuf
+	} else {
+		line = frag
+	}
+
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, overflowBuf, false, err
+	}
+
+	line = bytes.TrimSuffix(line, []byte("\n"))
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	return line, overflowBuf, errors.Is(err, io.EOF), nil
 }
 
 func extractMessage(line []byte) string {

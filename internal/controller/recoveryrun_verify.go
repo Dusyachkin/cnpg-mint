@@ -92,16 +92,24 @@ func formatVerifyMessage(overallPassed bool, workerRes worker.Result, threshPass
 	return strings.Join(parts, "; ")
 }
 
-func checkThresholds(verify v1alpha1.VerifySpec, rtoSeconds int64, rpoSeconds *int64) (bool, string) {
+func checkThresholds(verify v1alpha1.VerifySpec, rtoSeconds int64, rpoSeconds *int64, rpoLogReadFailed bool) (bool, string) {
 	var violations []string
 	if verify.RTOThreshold != nil && verify.RTOThreshold.Duration > 0 {
 		if time.Duration(rtoSeconds)*time.Second > verify.RTOThreshold.Duration {
 			violations = append(violations, fmt.Sprintf("RTO %ds exceeded threshold %s", rtoSeconds, verify.RTOThreshold.Duration))
 		}
 	}
-	if verify.RPOThreshold != nil && verify.RPOThreshold.Duration > 0 && rpoSeconds != nil {
-		if time.Duration(*rpoSeconds)*time.Second > verify.RPOThreshold.Duration {
+	hasRPOThreshold := verify.RPOThreshold != nil && verify.RPOThreshold.Duration > 0
+	if rpoSeconds != nil {
+		if hasRPOThreshold && time.Duration(*rpoSeconds)*time.Second > verify.RPOThreshold.Duration {
 			violations = append(violations, fmt.Sprintf("RPO %ds exceeded threshold %s", *rpoSeconds, verify.RPOThreshold.Duration))
+		}
+	} else {
+		switch {
+		case rpoLogReadFailed && (hasRPOThreshold || verify.RequireRPO):
+			violations = append(violations, "RPO could not be verified: failed to read PostgreSQL recovery logs")
+		case verify.RequireRPO:
+			violations = append(violations, "RPO timestamp required (requireRPO=true), none found in recovery logs")
 		}
 	}
 	if len(violations) > 0 {
