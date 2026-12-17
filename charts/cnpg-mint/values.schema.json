@@ -180,6 +180,10 @@
             "additionalLabels": {
               "type": "object"
             },
+            "staleGraceSeconds": {
+              "type": "integer",
+              "minimum": 60
+            },
             "staleThresholdSeconds": {
               "type": "integer",
               "minimum": 1

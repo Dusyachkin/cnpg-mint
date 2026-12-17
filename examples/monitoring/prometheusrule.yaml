@@ -22,7 +22,14 @@ spec:
               status and verification job logs.
 
         - alert: CnpgMintDrillStale
-          expr: ((((time() - cnpg_mint_drill_last_success_timestamp_seconds) > 129600) or (((time() - cnpg_mint_policy_created_timestamp_seconds) > 129600) unless on(policy, policy_namespace) cnpg_mint_drill_last_success_timestamp_seconds)) and on(policy, policy_namespace) (cnpg_mint_policy_suspended == 0))
+          expr: >-
+            (
+              ((time() - cnpg_mint_policy_next_due_timestamp_seconds) > 43200)
+              or
+              (((((time() - cnpg_mint_drill_last_success_timestamp_seconds) > 129600) or (((time() - cnpg_mint_policy_created_timestamp_seconds) > 129600) unless on(policy, policy_namespace) cnpg_mint_drill_last_success_timestamp_seconds)) unless on(policy, policy_namespace) cnpg_mint_policy_next_due_timestamp_seconds))
+            )
+            and on(policy, policy_namespace) (cnpg_mint_policy_suspended == 0)
+            and on(policy, policy_namespace) (cnpg_mint_policy_schedule_valid == 1)
           for: 15m
           labels:
             severity: warning
@@ -30,7 +37,7 @@ spec:
             summary: "CNPG DR verification drill is stale ({{ $labels.policy_namespace }}/{{ $labels.policy }})"
             description: >-
               RecoveryPolicy {{ $labels.policy }} in namespace {{ $labels.policy_namespace }}
-              has not recorded a successful DR verification drill for more than 36 hours.
+              missed its due scheduled DR verification drill by more than the 43200s (12h) grace window.
 
         - alert: CnpgMintRunFailures
           expr: increase(cnpg_mint_runs_total{result="failed"}[24h]) > 0
