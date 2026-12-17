@@ -9,6 +9,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
@@ -83,6 +84,19 @@ func (r *RecoveryRunReconciler) readVerifyWorkerResult(
 	}, nil
 }
 
+func applyBaseBackupRPOFallback(run *v1alpha1.RecoveryRun, baseBackupTime *time.Time, recoveryStart time.Time) {
+	if run.Status.Drill == nil {
+		run.Status.Drill = &v1alpha1.DrillStatus{}
+	}
+	if run.Status.Drill.RPOSeconds == nil && baseBackupTime != nil && !baseBackupTime.IsZero() {
+		bbUTC := baseBackupTime.UTC()
+		run.Status.RecoveryPointTime = &metav1.Time{Time: bbUTC}
+		rpoSec := max(int64(0), int64(recoveryStart.Sub(bbUTC).Seconds()))
+		run.Status.Drill.RPOSeconds = &rpoSec
+		run.Status.Drill.RPOSource = v1alpha1.RPOSourceBaseBackup
+	}
+}
+
 func formatVerifyMessage(overallPassed bool, workerRes worker.Result, threshPassed bool, threshMsg string) string {
 	if overallPassed {
 		if workerRes.Message != "" {
@@ -104,24 +118,31 @@ func formatVerifyMessage(overallPassed bool, workerRes worker.Result, threshPass
 	return strings.Join(parts, "; ")
 }
 
-func checkThresholds(verify v1alpha1.VerifySpec, rtoSeconds int64, rpoSeconds *int64, rpoLogReadFailed bool) (bool, string) {
+func checkThresholds(
+	verify v1alpha1.VerifySpec,
+	rtoSeconds int64,
+	rpoSeconds *int64,
+	rpoLogReadFailed, skipRPOThreshold bool,
+) (bool, string) {
 	var violations []string
 	if verify.RTOThreshold != nil && verify.RTOThreshold.Duration > 0 {
 		if time.Duration(rtoSeconds)*time.Second > verify.RTOThreshold.Duration {
 			violations = append(violations, fmt.Sprintf("RTO %ds exceeded threshold %s", rtoSeconds, verify.RTOThreshold.Duration))
 		}
 	}
-	hasRPOThreshold := verify.RPOThreshold != nil && verify.RPOThreshold.Duration > 0
-	if rpoSeconds != nil {
-		if hasRPOThreshold && time.Duration(*rpoSeconds)*time.Second > verify.RPOThreshold.Duration {
-			violations = append(violations, fmt.Sprintf("RPO %ds exceeded threshold %s", *rpoSeconds, verify.RPOThreshold.Duration))
-		}
-	} else {
-		switch {
-		case rpoLogReadFailed && (hasRPOThreshold || verify.RequireRPO):
-			violations = append(violations, "RPO could not be verified: failed to read PostgreSQL recovery logs")
-		case verify.RequireRPO:
-			violations = append(violations, "RPO timestamp required (requireRPO=true), none found in recovery logs")
+	if !skipRPOThreshold {
+		hasRPOThreshold := verify.RPOThreshold != nil && verify.RPOThreshold.Duration > 0
+		if rpoSeconds != nil {
+			if hasRPOThreshold && time.Duration(*rpoSeconds)*time.Second > verify.RPOThreshold.Duration {
+				violations = append(violations, fmt.Sprintf("RPO %ds exceeded threshold %s", *rpoSeconds, verify.RPOThreshold.Duration))
+			}
+		} else {
+			switch {
+			case rpoLogReadFailed && (hasRPOThreshold || verify.RequireRPO):
+				violations = append(violations, "RPO could not be verified: failed to read PostgreSQL recovery logs")
+			case verify.RequireRPO:
+				violations = append(violations, "RPO timestamp required (requireRPO=true), none found in recovery logs")
+			}
 		}
 	}
 	if len(violations) > 0 {

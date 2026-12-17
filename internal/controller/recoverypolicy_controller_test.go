@@ -12,12 +12,25 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
+
+func drainEvents(rec *events.FakeRecorder) []string {
+	var recorded []string
+	for {
+		select {
+		case ev := <-rec.Events:
+			recorded = append(recorded, ev)
+		default:
+			return recorded
+		}
+	}
+}
 
 type countingStatusClient struct {
 	client.Client
@@ -722,5 +735,386 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsMin, Name: minPolicy.Name}, minPolicy)).To(Succeed())
 		Expect(minPolicy.Status.LastScheduledTime).NotTo(BeNil())
 		Expect(minPolicy.Status.LastScheduledTime.UTC()).To(Equal(expectedSlot))
+	})
+
+	It("populates Status.NextScheduleTime when active and clears it when suspended or schedule is invalid", func() {
+		ns := createTestNamespace("policy-next-sched")
+		policy := newTestPolicy(ns, "next-sched-db", "0 4 * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: policy.Name}, policy)).To(Succeed())
+
+		baseDay := policy.CreationTimestamp.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+		policy.Status.LastScheduledTime = &metav1.Time{Time: baseDay}
+		Expect(k8sClient.Status().Update(ctx, policy)).To(Succeed())
+
+		now := baseDay.Add(2 * time.Hour)
+		expectedNext := baseDay.Add(4 * time.Hour)
+		reconciler := &RecoveryPolicyReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Clock:  func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: policy.Name}}
+
+		By("populating NextScheduleTime when active and valid")
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		Expect(policy.Status.NextScheduleTime).NotTo(BeNil())
+		Expect(policy.Status.NextScheduleTime.UTC()).To(Equal(expectedNext))
+
+		By("clearing NextScheduleTime when suspend is true")
+		policy.Spec.Suspend = true
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		Expect(policy.Status.NextScheduleTime).To(BeNil())
+
+		By("re-populating NextScheduleTime on resume and clearing when schedule becomes invalid")
+		policy.Spec.Suspend = false
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		Expect(policy.Status.NextScheduleTime).NotTo(BeNil())
+
+		policy.Spec.Schedule = "invalid-cron-expr"
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		Expect(policy.Status.NextScheduleTime).To(BeNil())
+	})
+
+	It("isolates forensic override RecoveryRuns from LastDrill while updating LastDrill (with RPOSource) on standard manual runs", func() {
+		ns := createTestNamespace("policy-forensic-sla")
+		policy := newTestPolicy(ns, "forensic-sla-db", "0 3 * * *")
+		policy.Spec.Suspend = true
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		t0 := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+
+		createCompletedRun := func(
+			name string,
+			spec v1alpha1.RecoveryRunSpec,
+			phase v1alpha1.RecoveryRunPhase,
+			completedAt time.Time,
+			rto, rpo int64,
+			rpoSource v1alpha1.RPOSource,
+			msg string,
+		) {
+			run := &v1alpha1.RecoveryRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: ns,
+					Labels:    map[string]string{naming.LabelPolicy: policy.Name},
+				},
+				Spec: spec,
+			}
+			Expect(k8sClient.Create(ctx, run)).To(Succeed())
+			run.Status.Phase = phase
+			run.Status.CompletedAt = &metav1.Time{Time: completedAt}
+			run.Status.Message = msg
+			run.Status.Drill = &v1alpha1.DrillStatus{
+				Passed:     phase.IsSucceeded(),
+				RTOSeconds: new(rto),
+				RPOSeconds: new(rpo),
+				RPOSource:  rpoSource,
+				Message:    msg,
+			}
+			Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+		}
+
+		// Initial scheduled drill succeeds.
+		createCompletedRun(
+			"scheduled-succ-1",
+			v1alpha1.RecoveryRunSpec{PolicyRef: corev1.LocalObjectReference{Name: policy.Name}},
+			v1alpha1.RecoveryRunPhaseSucceeded,
+			t0,
+			35,
+			12,
+			v1alpha1.RPOSourceTransaction,
+			"Scheduled drill passed",
+		)
+
+		reconciler := &RecoveryPolicyReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Clock:  func() time.Time { return t0.Add(time.Hour) },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: policy.Name}}
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		Expect(policy.Status.LastDrill).NotTo(BeNil())
+		Expect(policy.Status.LastDrill.RunName).To(Equal("scheduled-succ-1"))
+		Expect(policy.Status.LastDrill.RPOSource).To(Equal(v1alpha1.RPOSourceTransaction))
+
+		By("ignoring newer forensic RecoveryRuns with recoveryTarget, skipVerify, or keepClusterFor overrides")
+		createCompletedRun(
+			"forensic-target-fail",
+			v1alpha1.RecoveryRunSpec{
+				PolicyRef:      corev1.LocalObjectReference{Name: policy.Name},
+				RecoveryTarget: &v1alpha1.RecoveryTargetSpec{TargetTime: testCELTargetTime},
+			},
+			v1alpha1.RecoveryRunPhaseFailed,
+			t0.Add(10*time.Minute),
+			50,
+			86400,
+			v1alpha1.RPOSourceTransaction,
+			"Forensic PITR failed",
+		)
+		createCompletedRun(
+			"forensic-skipverify-succ",
+			v1alpha1.RecoveryRunSpec{
+				PolicyRef:  corev1.LocalObjectReference{Name: policy.Name},
+				SkipVerify: true,
+			},
+			v1alpha1.RecoveryRunPhaseSucceeded,
+			t0.Add(20*time.Minute),
+			20,
+			5,
+			v1alpha1.RPOSourceTransaction,
+			"Forensic skipVerify succeeded",
+		)
+		createCompletedRun(
+			"forensic-keepcluster-succ",
+			v1alpha1.RecoveryRunSpec{
+				PolicyRef:      corev1.LocalObjectReference{Name: policy.Name},
+				KeepClusterFor: &metav1.Duration{Duration: time.Hour},
+			},
+			v1alpha1.RecoveryRunPhaseSucceeded,
+			t0.Add(30*time.Minute),
+			22,
+			6,
+			v1alpha1.RPOSourceTransaction,
+			"Forensic keepClusterFor succeeded",
+		)
+
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		Expect(policy.Status.LastDrill).NotTo(BeNil())
+		Expect(policy.Status.LastDrill.RunName).To(Equal("scheduled-succ-1"))
+		Expect(policy.Status.LastDrill.Passed).To(BeTrue())
+		Expect(policy.Status.LastDrill.LastSuccessAt).NotTo(BeNil())
+		Expect(policy.Status.LastDrill.LastSuccessAt.UTC()).To(Equal(t0))
+
+		By("updating LastDrill and RPOSource when a manual RecoveryRun without overrides completes")
+		tManual := t0.Add(40 * time.Minute)
+		createCompletedRun(
+			"manual-standard-run",
+			v1alpha1.RecoveryRunSpec{PolicyRef: corev1.LocalObjectReference{Name: policy.Name}},
+			v1alpha1.RecoveryRunPhaseSucceeded,
+			tManual,
+			28,
+			3600,
+			v1alpha1.RPOSourceBaseBackup,
+			"Manual quiet DB drill passed",
+		)
+
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		Expect(policy.Status.LastDrill).NotTo(BeNil())
+		Expect(policy.Status.LastDrill.RunName).To(Equal("manual-standard-run"))
+		Expect(policy.Status.LastDrill.Passed).To(BeTrue())
+		Expect(policy.Status.LastDrill.RPOSource).To(Equal(v1alpha1.RPOSourceBaseBackup))
+		Expect(policy.Status.LastDrill.RPOSeconds).To(Equal(new(int64(3600))))
+		Expect(policy.Status.LastDrill.LastSuccessAt.UTC()).To(Equal(tManual))
+	})
+
+	It("preserves Succeeded forensic runs before RetainUntil and buckets expired forensic pruning separately from scheduled drills", func() {
+		ns := createTestNamespace("policy-forensic-prune")
+		policy := newTestPolicy(ns, "forensic-prune-db", "0 3 * * *")
+		policy.Spec.Suspend = true
+		policy.Spec.HistoryLimit = v1alpha1.HistoryLimitSpec{
+			Successful: new(int32(1)),
+			Failed:     new(int32(1)),
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		now := time.Date(2026, 6, 12, 10, 0, 0, 0, time.UTC)
+		retainUntil := now.Add(2 * time.Hour)
+
+		createSuccRun := func(name string, completedAt time.Time, keepFor time.Duration, retain *time.Time) {
+			spec := v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			}
+			if keepFor > 0 {
+				spec.KeepClusterFor = &metav1.Duration{Duration: keepFor}
+			}
+			run := &v1alpha1.RecoveryRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: ns,
+					Labels:    map[string]string{naming.LabelPolicy: policy.Name},
+				},
+				Spec: spec,
+			}
+			Expect(k8sClient.Create(ctx, run)).To(Succeed())
+			run.Status.Phase = v1alpha1.RecoveryRunPhaseSucceeded
+			run.Status.CompletedAt = &metav1.Time{Time: completedAt}
+			if retain != nil {
+				run.Status.RetainUntil = &metav1.Time{Time: *retain}
+			}
+			Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+		}
+
+		const (
+			schedKeepName    = "sched-succ-keep"
+			forensicOldName  = "forensic-succ-old"
+			forensicNewName  = "forensic-succ-new"
+			forensicZeroName = "forensic-zero-limit"
+		)
+
+		// One scheduled succeeded run, plus two newer forensic succeeded runs with active RetainUntil.
+		createSuccRun(schedKeepName, now.Add(-30*time.Minute), 0, nil)
+		createSuccRun(forensicOldName, now.Add(-20*time.Minute), 2*time.Hour, &retainUntil)
+		createSuccRun(forensicNewName, now.Add(-10*time.Minute), 2*time.Hour, &retainUntil)
+
+		reconciler := &RecoveryPolicyReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Clock:  func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: policy.Name}}
+
+		By("preserving both active-retention forensic runs and the scheduled run while now < RetainUntil")
+		res, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(2 * time.Hour))
+
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: schedKeepName}, &v1alpha1.RecoveryRun{})).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: forensicOldName}, &v1alpha1.RecoveryRun{})).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: forensicNewName}, &v1alpha1.RecoveryRun{})).To(Succeed())
+
+		By("pruning excess expired forensic runs to historyLimit.successful=1 without evicting scheduled drill history")
+		now = retainUntil.Add(time.Minute)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: schedKeepName}, &v1alpha1.RecoveryRun{})).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: forensicNewName}, &v1alpha1.RecoveryRun{})).To(Succeed())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: forensicOldName}, &v1alpha1.RecoveryRun{}))).To(BeTrue())
+
+		By("preserving an active-retention Succeeded forensic run even when historyLimit.successful is 0, then pruning after expiry")
+		futureRetain := now.Add(time.Hour)
+		createSuccRun(forensicZeroName, now, time.Hour, &futureRetain)
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		policy.Spec.HistoryLimit.Successful = new(int32(0))
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: forensicZeroName}, &v1alpha1.RecoveryRun{})).To(Succeed())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: schedKeepName}, &v1alpha1.RecoveryRun{}))).To(BeTrue())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: forensicNewName}, &v1alpha1.RecoveryRun{}))).To(BeTrue())
+
+		now = futureRetain.Add(time.Minute)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: forensicZeroName}, &v1alpha1.RecoveryRun{}))).To(BeTrue())
+	})
+
+	It("emits RecoveryPolicy Events on RunScheduled, ScheduleSkipped, InvalidSchedule, PolicySuspended, and PolicyResumed without duplicate spam", func() {
+		ns := createTestNamespace("policy-events")
+		rec := events.NewFakeRecorder(32)
+
+		policy := newTestPolicy(ns, "events-db", "* * * * *")
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: policy.Name}, policy)).To(Succeed())
+
+		now := policy.CreationTimestamp.UTC().Add(2 * time.Minute)
+		slot1 := now.Truncate(time.Minute)
+		reconciler := &RecoveryPolicyReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: rec,
+			Clock:    func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: policy.Name}}
+
+		By("emitting RunScheduled when creating a scheduled RecoveryRun")
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		evs := drainEvents(rec)
+		Expect(evs).To(HaveLen(1))
+		Expect(evs[0]).To(ContainSubstring("Normal RunScheduled Scheduled RecoveryRun " + naming.CronRunName(policy.Name, slot1)))
+
+		By("emitting zero events on steady-state reconcile when no new slot is due")
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(drainEvents(rec)).To(BeEmpty())
+
+		By("emitting ScheduleSkipped when an active RecoveryRun blocks the next cron slot")
+		now = slot1.Add(time.Minute)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		evs = drainEvents(rec)
+		Expect(evs).To(HaveLen(1))
+		Expect(evs[0]).To(ContainSubstring("Normal ScheduleSkipped Skipped scheduled slot"))
+
+		By("emitting PolicySuspended once on suspend transition and PolicyResumed once on resume")
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		policy.Spec.Suspend = true
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		evs = drainEvents(rec)
+		Expect(evs).To(HaveLen(1))
+		Expect(evs[0]).To(ContainSubstring("Normal PolicySuspended"))
+
+		// Steady-state while suspended emits no duplicate event.
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(drainEvents(rec)).To(BeEmpty())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		policy.Spec.Suspend = false
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+
+		now = now.Add(10 * time.Second)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		evs = drainEvents(rec)
+		Expect(evs).To(HaveLen(1))
+		Expect(evs[0]).To(ContainSubstring("Normal PolicyResumed"))
+
+		By("emitting Warning InvalidSchedule once when schedule transitions to invalid, and not on 409 Conflict")
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		policy.Spec.Schedule = "bad-schedule"
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+
+		conflictClient := &conflictInjectingClient{
+			Client:                k8sClient,
+			statusUpdateConflicts: 1,
+		}
+		reconciler.Client = conflictClient
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(drainEvents(rec)).To(BeEmpty())
+
+		reconciler.Client = k8sClient
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		evs = drainEvents(rec)
+		Expect(evs).To(HaveLen(1))
+		Expect(evs[0]).To(ContainSubstring("Warning InvalidSchedule Invalid cron schedule"))
+
+		// Subsequent reconcile of unchanged invalid schedule emits no duplicate event.
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(drainEvents(rec)).To(BeEmpty())
 	})
 })

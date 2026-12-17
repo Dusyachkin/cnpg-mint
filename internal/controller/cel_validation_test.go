@@ -10,8 +10,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
+	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
 
 const (
@@ -238,5 +241,97 @@ var _ = Describe("CRD CEL Validation", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(found).To(BeTrue())
 		Expect(val).To(BeFalse())
+	})
+
+	It("validates RecoveryRun v0.2.0 override fields, enforces immutability, and allows finalizer patches", func() {
+		ns := createTestNamespace("cel-run-overrides")
+
+		By("rejecting negative keepClusterFor on RecoveryRun")
+		negKeepRun := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "neg-keep-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef:      corev1.LocalObjectReference{Name: testCELPolicyName},
+				KeepClusterFor: &metav1.Duration{Duration: -5 * time.Minute},
+			},
+		}
+		err := k8sClient.Create(ctx, negKeepRun)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("keepClusterFor must be a non-negative duration"))
+
+		By("rejecting conflicting recoveryTarget (targetTime + targetLSN) on RecoveryRun")
+		conflictTargetRun := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "conflict-target-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: testCELPolicyName},
+				RecoveryTarget: &v1alpha1.RecoveryTargetSpec{
+					TargetTime: testCELTargetTime,
+					TargetLSN:  "0/16B3748",
+				},
+			},
+		}
+		err = k8sClient.Create(ctx, conflictTargetRun)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("at most one of targetTime, targetLSN, targetName, or targetXID may be specified"))
+
+		By("accepting valid recoveryTarget, skipVerify: true, and keepClusterFor: 2h")
+		forensicRun := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "valid-forensic-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: testCELPolicyName},
+				RecoveryTarget: &v1alpha1.RecoveryTargetSpec{
+					TargetTime: testCELTargetTime,
+				},
+				SkipVerify:     true,
+				KeepClusterFor: &metav1.Duration{Duration: 2 * time.Hour},
+			},
+		}
+		Expect(k8sClient.Create(ctx, forensicRun)).To(Succeed())
+
+		runKey := types.NamespacedName{Namespace: ns, Name: forensicRun.Name}
+
+		By("allowing finalizer patches on an existing RecoveryRun with overrides")
+		Expect(k8sClient.Get(ctx, runKey, forensicRun)).To(Succeed())
+		patchBase := forensicRun.DeepCopy()
+		controllerutil.AddFinalizer(forensicRun, naming.FinalizerName)
+		Expect(k8sClient.Patch(ctx, forensicRun, client.MergeFrom(patchBase))).To(Succeed())
+
+		Expect(k8sClient.Get(ctx, runKey, forensicRun)).To(Succeed())
+		Expect(controllerutil.ContainsFinalizer(forensicRun, naming.FinalizerName)).To(BeTrue())
+
+		patchBase = forensicRun.DeepCopy()
+		controllerutil.RemoveFinalizer(forensicRun, naming.FinalizerName)
+		Expect(k8sClient.Patch(ctx, forensicRun, client.MergeFrom(patchBase))).To(Succeed())
+
+		By("rejecting mutations to recoveryTarget after creation")
+		Expect(k8sClient.Get(ctx, runKey, forensicRun)).To(Succeed())
+		forensicRun.Spec.RecoveryTarget = &v1alpha1.RecoveryTargetSpec{
+			TargetTime: "2026-12-15T00:00:00Z",
+		}
+		err = k8sClient.Update(ctx, forensicRun)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("recoveryTarget is immutable"))
+
+		By("rejecting mutations to skipVerify after creation")
+		Expect(k8sClient.Get(ctx, runKey, forensicRun)).To(Succeed())
+		forensicRun.Spec.SkipVerify = false
+		err = k8sClient.Update(ctx, forensicRun)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("skipVerify is immutable"))
+
+		By("rejecting mutations to keepClusterFor after creation")
+		Expect(k8sClient.Get(ctx, runKey, forensicRun)).To(Succeed())
+		forensicRun.Spec.KeepClusterFor = &metav1.Duration{Duration: time.Hour}
+		err = k8sClient.Update(ctx, forensicRun)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("keepClusterFor is immutable"))
 	})
 })

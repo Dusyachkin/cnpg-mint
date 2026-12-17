@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
@@ -15,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,6 +43,7 @@ const (
 	cnpgClusterLabel        = "cnpg.io/cluster"
 	cnpgJobRoleLabel        = "cnpg.io/jobRole"
 	jobNameLabel            = "job-name"
+	queueTimeoutMsg         = "Queue timeout exceeded"
 	recoveryTimeoutMsg      = "Recovery timeout exceeded"
 	verifyTimeoutMsg        = "Verification timeout exceeded"
 	totalTimeoutMsg         = "Total timeout exceeded"
@@ -54,6 +57,7 @@ type RecoveryRunReconciler struct {
 	KubeClient     kubernetes.Interface
 	PodLogStreamer func(ctx context.Context, namespace, podName, containerName string) (io.ReadCloser, error)
 	Scheme         *runtime.Scheme
+	Recorder       events.EventRecorder
 	MaxConcurrent  int
 	WorkerImage    string
 	Clock          func() time.Time
@@ -143,6 +147,8 @@ func (r *RecoveryRunReconciler) reconcilePending(
 				return ctrl.Result{}, err
 			}
 			metrics.RecordRunResult(run.Spec.PolicyRef.Name, run.Namespace, string(v1alpha1.RecoveryRunPhaseFailed), "failed")
+			recordEvent(r.Recorder, run, nil, corev1.EventTypeWarning, eventReasonDrillFailed, eventActionComplete,
+				"%s", run.Status.Message)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -175,6 +181,8 @@ func (r *RecoveryRunReconciler) reconcilePending(
 	}
 
 	log.Info("Queued RecoveryRun", "run", run.Name, "policy", policy.Name, "cluster", run.Status.ClusterName)
+	recordEvent(r.Recorder, run, nil, corev1.EventTypeNormal, eventReasonQueued, eventActionQueue,
+		"Queued waiting for execution slot (cluster %s)", run.Status.ClusterName)
 	return ctrl.Result{RequeueAfter: time.Second}, nil
 }
 
@@ -200,7 +208,7 @@ func (r *RecoveryRunReconciler) reconcileQueued(
 	}
 	queueTimeout := policy.Spec.Timeouts.GetQueueTimeout()
 	if now.Sub(queuedAt) > queueTimeout {
-		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed, "Queue timeout exceeded", now)
+		return r.transitionTimedOutToCleaningUp(ctx, run, queueTimeoutMsg, now)
 	}
 
 	// Use uncached APIReader to avoid race conditions when counting executing slots.
@@ -259,6 +267,8 @@ func (r *RecoveryRunReconciler) reconcileQueued(
 		return ctrl.Result{}, err
 	}
 
+	recordEvent(r.Recorder, run, nil, corev1.EventTypeNormal, eventReasonRecoveryStarted, eventActionRestore,
+		"Created quarantine Cluster %s and started recovery", clusterName)
 	return ctrl.Result{RequeueAfter: activePollInterval}, nil
 }
 
@@ -267,8 +277,6 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 	run *v1alpha1.RecoveryRun,
 	now time.Time,
 ) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	var policy v1alpha1.RecoveryPolicy
 	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -282,12 +290,12 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 	if now.Sub(recoveryStart) > policy.Spec.Timeouts.GetRecoveryTimeout() {
 		clusterPhase, pods := collectFailureDiagnostics(ctx, r.reader(), run.Namespace, run.Status.ClusterName, "")
 		msg := formatFailureDiagnostics(recoveryTimeoutMsg, clusterPhase, pods)
-		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed, msg, now)
+		return r.transitionTimedOutToCleaningUp(ctx, run, msg, now)
 	}
 	if now.Sub(recoveryStart) > policy.Spec.Timeouts.GetTotalTimeout() {
 		clusterPhase, pods := collectFailureDiagnostics(ctx, r.reader(), run.Namespace, run.Status.ClusterName, "")
 		msg := formatFailureDiagnostics(totalTimeoutMsg, clusterPhase, pods)
-		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed, msg, now)
+		return r.transitionTimedOutToCleaningUp(ctx, run, msg, now)
 	}
 
 	var cluster cnpgv1.Cluster
@@ -307,6 +315,17 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 		return ctrl.Result{RequeueAfter: activePollInterval}, nil
 	}
 
+	return r.finishRestoringHealthyCluster(ctx, run, &policy, recoveryStart, now)
+}
+
+func (r *RecoveryRunReconciler) finishRestoringHealthyCluster(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	policy *v1alpha1.RecoveryPolicy,
+	recoveryStart, now time.Time,
+) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
 	rtoSeconds := max(int64(0), int64(now.Sub(recoveryStart).Seconds()))
 	rpoSeconds, rpoLogReadFailed := r.resolveRPOSeconds(ctx, run, recoveryStart)
 	setRPOLogReadCondition(run, rpoLogReadFailed)
@@ -316,9 +335,24 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 		RTOSeconds: new(rtoSeconds),
 		RPOSeconds: rpoSeconds,
 	}
+	if rpoSeconds != nil {
+		run.Status.Drill.RPOSource = v1alpha1.RPOSourceTransaction
+	}
+
+	if run.Spec.SkipVerify {
+		msg := "Recovery succeeded (verification skipped)"
+		run.Status.Drill.Passed = true
+		run.Status.Drill.Message = msg
+		updated, res, err := r.updateCleaningUpStatus(ctx, run, v1alpha1.RecoveryRunPhaseSucceeded, msg, now)
+		if updated {
+			r.emitRecoveryCompleted(run, rtoSeconds)
+		}
+		return res, err
+	}
 
 	if !policy.Spec.Verify.IsEnabled() {
-		passed, msg := checkThresholds(policy.Spec.Verify, rtoSeconds, rpoSeconds, rpoLogReadFailed)
+		skipRPOThreshold := run.Spec.RecoveryTarget != nil
+		passed, msg := checkThresholds(policy.Spec.Verify, rtoSeconds, rpoSeconds, rpoLogReadFailed, skipRPOThreshold)
 		if passed {
 			msg = "Recovery succeeded (verification disabled)"
 		}
@@ -330,11 +364,15 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 		if !passed {
 			terminalPhase = v1alpha1.RecoveryRunPhaseFailed
 		}
-		return r.transitionToCleaningUp(ctx, run, terminalPhase, msg, now)
+		updated, res, err := r.updateCleaningUpStatus(ctx, run, terminalPhase, msg, now)
+		if updated {
+			r.emitRecoveryCompleted(run, rtoSeconds)
+		}
+		return res, err
 	}
 
 	jobName := naming.VerifyJobName(run.Status.ClusterName)
-	job, err := cnpg.BuildVerifyJob(&policy, run, run.Status.ClusterName, jobName, r.workerImage())
+	job, err := cnpg.BuildVerifyJob(policy, run, run.Status.ClusterName, jobName, r.workerImage())
 	if err != nil {
 		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed,
 			fmt.Sprintf("Failed to build verify Job: %v", err), now)
@@ -353,6 +391,7 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.Phase = v1alpha1.RecoveryRunPhaseVerifying
+	run.Status.VerifyStartedAt = &metav1.Time{Time: now}
 	run.Status.PhaseStartedAt = &metav1.Time{Time: now}
 	run.Status.Message = fmt.Sprintf("Running verification Job %s", jobName)
 
@@ -363,7 +402,15 @@ func (r *RecoveryRunReconciler) reconcileRestoring(
 		return ctrl.Result{}, err
 	}
 
+	r.emitRecoveryCompleted(run, rtoSeconds)
+	recordEvent(r.Recorder, run, nil, corev1.EventTypeNormal, eventReasonVerificationStarted, eventActionVerify,
+		"Started verification Job %s", jobName)
 	return ctrl.Result{RequeueAfter: activePollInterval}, nil
+}
+
+func (r *RecoveryRunReconciler) emitRecoveryCompleted(run *v1alpha1.RecoveryRun, rtoSeconds int64) {
+	recordEvent(r.Recorder, run, nil, corev1.EventTypeNormal, eventReasonRecoveryCompleted, eventActionRestore,
+		"Quarantine Cluster %s became healthy in %ds", run.Status.ClusterName, rtoSeconds)
 }
 
 func (r *RecoveryRunReconciler) reconcileVerifying(
@@ -389,13 +436,13 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 	if now.Sub(verifyStart) > policy.Spec.Timeouts.GetVerifyTimeout() {
 		clusterPhase, pods := collectFailureDiagnostics(ctx, r.reader(), run.Namespace, run.Status.ClusterName, diagJobName)
 		msg := formatFailureDiagnostics(verifyTimeoutMsg, clusterPhase, pods)
-		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed, msg, now)
+		return r.transitionTimedOutToCleaningUp(ctx, run, msg, now)
 	}
 	recoveryStart := recoveryStartTime(run)
 	if now.Sub(recoveryStart) > policy.Spec.Timeouts.GetTotalTimeout() {
 		clusterPhase, pods := collectFailureDiagnostics(ctx, r.reader(), run.Namespace, run.Status.ClusterName, diagJobName)
 		msg := formatFailureDiagnostics(totalTimeoutMsg, clusterPhase, pods)
-		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed, msg, now)
+		return r.transitionTimedOutToCleaningUp(ctx, run, msg, now)
 	}
 
 	jobName := naming.VerifyJobName(run.Status.ClusterName)
@@ -424,18 +471,23 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 		}
 	}
 
+	run.Status.VerifyCompletedAt = &metav1.Time{Time: now}
 	if run.Status.Drill == nil {
 		run.Status.Drill = &v1alpha1.DrillStatus{}
 	}
+	applyBaseBackupRPOFallback(run, workerRes.BaseBackupTime, recoveryStart)
 	run.Status.Drill.AmcheckPassed = new(workerRes.AmcheckPassed)
+	run.Status.Drill.AmcheckDurationMillis = workerRes.AmcheckDurationMillis
 	run.Status.Drill.AssertionsPassed = new(workerRes.AssertionsPassed)
+	run.Status.Drill.Assertions = slices.Clone(workerRes.Assertions)
 
 	var rtoSec int64
 	if run.Status.Drill.RTOSeconds != nil {
 		rtoSec = *run.Status.Drill.RTOSeconds
 	}
 	rpoLogReadFailed := meta.IsStatusConditionFalse(run.Status.Conditions, conditionRPOLogRead)
-	threshPassed, threshMsg := checkThresholds(policy.Spec.Verify, rtoSec, run.Status.Drill.RPOSeconds, rpoLogReadFailed)
+	skipRPOThreshold := run.Spec.RecoveryTarget != nil
+	threshPassed, threshMsg := checkThresholds(policy.Spec.Verify, rtoSec, run.Status.Drill.RPOSeconds, rpoLogReadFailed, skipRPOThreshold)
 
 	overallPassed := workerRes.Passed && threshPassed
 	msg := naming.TruncateUTF8(formatVerifyMessage(overallPassed, workerRes, threshPassed, threshMsg), maxStatusMsgBytes)
@@ -462,7 +514,7 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 		terminalPhase = v1alpha1.RecoveryRunPhaseFailed
 	}
 
-	retainFor, err := r.failedRetentionDuration(ctx, run, terminalPhase)
+	retainFor, err := r.effectiveRetentionDuration(ctx, run, terminalPhase)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -487,10 +539,12 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 		}
 	}
 
+	cleanupStart := phaseStartTime(run)
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.Phase = terminalPhase
 	run.Status.CompletedAt = &metav1.Time{Time: now}
 	run.Status.PhaseStartedAt = &metav1.Time{Time: now}
+	run.Status.Timings = computePhaseTimings(run, cleanupStart, now)
 	if retainFor > 0 {
 		run.Status.RetainUntil = &metav1.Time{Time: now.Add(retainFor)}
 	}
@@ -510,6 +564,7 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 		resultLabel = "succeeded"
 	}
 	metrics.RecordRunResult(run.Spec.PolicyRef.Name, run.Namespace, string(terminalPhase), resultLabel)
+	r.emitTerminalRunEvent(run, terminalPhase)
 
 	if run.Status.RetainUntil != nil {
 		log.Info("Completed RecoveryRun",
@@ -537,6 +592,31 @@ func (r *RecoveryRunReconciler) reconcileCleaningUp(
 	return ctrl.Result{}, nil
 }
 
+func (r *RecoveryRunReconciler) emitTerminalRunEvent(
+	run *v1alpha1.RecoveryRun,
+	terminalPhase v1alpha1.RecoveryRunPhase,
+) {
+	msg := run.Status.Message
+	if terminalPhase.IsSucceeded() {
+		if msg == "" {
+			msg = "Recovery drill succeeded"
+		}
+		if run.Status.RetainUntil != nil {
+			recordEvent(r.Recorder, run, nil, corev1.EventTypeNormal, eventReasonDrillSucceeded, eventActionComplete,
+				"%s (retained until %s)", msg, run.Status.RetainUntil.UTC().Format(time.RFC3339))
+			return
+		}
+		recordEvent(r.Recorder, run, nil, corev1.EventTypeNormal, eventReasonDrillSucceeded, eventActionComplete,
+			"%s", msg)
+		return
+	}
+	if msg == "" {
+		msg = "Recovery drill failed"
+	}
+	recordEvent(r.Recorder, run, nil, corev1.EventTypeWarning, eventReasonDrillFailed, eventActionComplete,
+		"%s", msg)
+}
+
 func (r *RecoveryRunReconciler) transitionToCleaningUp(
 	ctx context.Context,
 	run *v1alpha1.RecoveryRun,
@@ -544,6 +624,31 @@ func (r *RecoveryRunReconciler) transitionToCleaningUp(
 	message string,
 	now time.Time,
 ) (ctrl.Result, error) {
+	_, res, err := r.updateCleaningUpStatus(ctx, run, terminalPhase, message, now)
+	return res, err
+}
+
+func (r *RecoveryRunReconciler) transitionTimedOutToCleaningUp(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	message string,
+	now time.Time,
+) (ctrl.Result, error) {
+	updated, res, err := r.updateCleaningUpStatus(ctx, run, v1alpha1.RecoveryRunPhaseFailed, message, now)
+	if updated {
+		recordEvent(r.Recorder, run, nil, corev1.EventTypeWarning, eventReasonRunTimedOut, eventActionTimeout,
+			"%s", run.Status.Message)
+	}
+	return res, err
+}
+
+func (r *RecoveryRunReconciler) updateCleaningUpStatus(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	terminalPhase v1alpha1.RecoveryRunPhase,
+	message string,
+	now time.Time,
+) (bool, ctrl.Result, error) {
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.Phase = v1alpha1.RecoveryRunPhaseCleaningUp
 	run.Status.TerminalPhase = terminalPhase
@@ -552,11 +657,11 @@ func (r *RecoveryRunReconciler) transitionToCleaningUp(
 
 	if err := r.Status().Update(ctx, run); err != nil {
 		if apierrors.IsConflict(err) {
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			return false, ctrl.Result{RequeueAfter: time.Second}, nil
 		}
-		return ctrl.Result{}, err
+		return false, ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: time.Second}, nil
+	return true, ctrl.Result{RequeueAfter: time.Second}, nil
 }
 
 func (r *RecoveryRunReconciler) reader() client.Reader {
