@@ -52,17 +52,18 @@ Instead of brittle ad-hoc cron scripts, **cnpg-mint** turns DR drills into a dec
 ## Features
 
 - **Declarative DR drills** via `RecoveryPolicy` (cron schedule, concurrency policy, retention limits) and `RecoveryRun` (phase state machine: `Pending → Queued → Restoring → Verifying → CleaningUp → Succeeded/Failed`).
+- **On-demand forensics & PITR** via immutable `RecoveryRun` overrides (`recoveryTarget`, `keepClusterFor`, `skipVerify`) automatically isolated from `RecoveryPolicy.status.lastDrill` and Prometheus SLA metrics.
 - **CNPG-I plugin recovery** supporting `barman-cloud.cloudnative-pg.io` (`ObjectStore`) and generic CNPG external cluster plugins.
 - **Automated verification worker (`cnpg-mint-worker`)**:
   - Structural B-tree / heap integrity checks via `pg_amcheck --install-missing`.
-  - Fail-closed read-only SQL assertions (`BEGIN TRANSACTION READ ONLY`, strictly expecting 1 row × 1 boolean column = `true`) without leaking row data into Kubernetes status.
-- **Measured RTO & technical RPO** extracted from PostgreSQL recovery logs, evaluated against configurable `rtoThreshold` and `rpoThreshold`.
+  - Fail-closed read-only SQL assertions (`BEGIN TRANSACTION READ ONLY`, strictly expecting 1 row × 1 boolean column = `true`) with per-assertion outcomes and timings (`status.drill.assertions`) without leaking row data into Kubernetes status.
+- **Measured RTO & technical RPO** extracted from PostgreSQL recovery logs (`rpoSource: Transaction`, with automatic `BaseBackup` fallback via `backup_label.old` for idle databases), evaluated against configurable `rtoThreshold` and `rpoThreshold`.
 - **Serialized queue & Reaper**: prevents resource storms across many databases via `--max-concurrent`, enforces queue/recovery/verify/total timeouts, and garbage-collects orphaned clusters/jobs.
 - **Defense-in-depth security**:
   - Strictly namespace-scoped RBAC (no `ClusterRole` on `Secret`).
   - Pod Security Standards (`restricted`) for both the controller and verification Jobs.
   - Optional default-deny quarantine `NetworkPolicy` bundle isolating ephemeral PostgreSQL pods and verification Jobs (worker pods have zero egress to S3 or the Kubernetes API server).
-- **Prometheus metrics** via a cache-backed collector (survives restarts, leaves no stale series when policies are deleted).
+- **Rich Kubernetes & Prometheus observability**: native Kubernetes `Events` on `RecoveryPolicy` and `RecoveryRun` transitions, structured phase durations (`status.timings`), and a cache-backed Prometheus collector with schedule-aware staleness gauges.
 
 ## Prerequisites & Compatibility
 
@@ -206,23 +207,71 @@ EOF
 kubectl -n cnpg-mint-quarantine get recoverypolicies,recoveryruns
 ```
 
-## Prometheus metrics & alerting
+## On-demand forensics & PITR (`RecoveryRun` overrides)
+
+You can recover a backup to an exact Point-In-Time Recovery (PITR) target and retain the ephemeral quarantine cluster for interactive forensic inspection without modifying the parent `RecoveryPolicy`:
+
+```yaml
+apiVersion: cnpg-mint.io/v1alpha1
+kind: RecoveryRun
+metadata:
+  name: orders-db-pitr-forensics
+  namespace: cnpg-mint-quarantine
+spec:
+  policyRef:
+    name: orders-db-dr
+  recoveryTarget:
+    targetTime: "2026-04-15T14:29:00Z"
+  skipVerify: true
+  keepClusterFor: 2h
+```
+
+- **SLA metric isolation:** Any `RecoveryRun` that sets an override (`spec.recoveryTarget`, `spec.skipVerify: true`, or `spec.keepClusterFor > 0s`) is automatically isolated from `RecoveryPolicy.status.lastDrill` and the `cnpg_mint_drill_*` Prometheus SLA gauges. A manual `RecoveryRun` that specifies only `spec.policyRef` executes a standard drill and updates `lastDrill`.
+- **Inspecting inside quarantine:** You do not need to open port `5432` in `NetworkPolicy` to query a retained forensic cluster. Read `status.clusterName` from the `RecoveryRun` and `kubectl exec` directly into the primary pod:
+
+```bash
+kubectl -n cnpg-mint-quarantine get recoveryrun orders-db-pitr-forensics \
+  -o jsonpath='{.status.clusterName}{"\n"}'
+
+kubectl exec -it -n cnpg-mint-quarantine <clusterName>-1 -c postgres -- psql -U postgres
+```
+
+- **Early teardown:** The cluster is retained until `status.retainUntil` (`keepClusterFor` after completion). Delete the `RecoveryRun` at any time to release and garbage-collect the ephemeral cluster immediately:
+
+```bash
+kubectl delete recoveryrun orders-db-pitr-forensics -n cnpg-mint-quarantine
+```
+
+## Status, Events & Prometheus metrics
+
+### Status breakdown & Kubernetes Events
+
+Each `RecoveryPolicy` and `RecoveryRun` exposes structured diagnostic metadata and emits native Kubernetes `Events` across lifecycle transitions (`kubectl describe recoverypolicy <name>`, `kubectl describe recoveryrun <name>`):
+
+- **RPO source (`status.drill.rpoSource`):** Reports `Transaction` when technical RPO was derived from a recovered WAL transaction timestamp, or `BaseBackup` when an idle database had no post-backup WAL transactions and RPO fell back to `START WAL LOCATION` / `START TIME` in `backup_label.old`.
+- **Phase timings (`status.timings`):** Records `queueSeconds`, `restoreSeconds`, `verifySeconds`, `cleanupSeconds`, and `totalSeconds` (active execution time excluding queue wait).
+- **Per-assertion outcomes (`status.drill.assertions`):** Lists sanitized `name`, `database`, `passed`, `durationMillis`, and `message` (SQLSTATE or contract error, never raw row values or PostgreSQL `DETAIL`), alongside `status.drill.amcheckDurationMillis`.
+
+### Prometheus metrics & alerting
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
 | `cnpg_mint_drill_status` | Gauge | `policy`, `policy_namespace` | Latest drill result (`1` = passed, `0` = failed) |
 | `cnpg_mint_drill_last_success_timestamp_seconds` | Gauge | `policy`, `policy_namespace` | Unix timestamp of the last successful DR drill |
 | `cnpg_mint_drill_rto_seconds` | Gauge | `policy`, `policy_namespace` | Time from restore start to a healthy cluster |
-| `cnpg_mint_drill_rpo_seconds` | Gauge | `policy`, `policy_namespace` | Age of the recovery point from PostgreSQL logs |
+| `cnpg_mint_drill_rpo_seconds` | Gauge | `policy`, `policy_namespace` | Age of the recovery point from PostgreSQL logs or `backup_label.old` |
 | `cnpg_mint_policy_schedule_valid` | Gauge | `policy`, `policy_namespace` | Whether the `RecoveryPolicy` cron schedule is valid (`1` = valid, `0` = invalid) |
 | `cnpg_mint_policy_suspended` | Gauge | `policy`, `policy_namespace` | Whether the `RecoveryPolicy` is suspended (`1` = suspended, `0` = active) |
 | `cnpg_mint_policy_created_timestamp_seconds` | Gauge | `policy`, `policy_namespace` | Unix timestamp when the `RecoveryPolicy` was created |
+| `cnpg_mint_policy_expected_interval_seconds` | Gauge | `policy`, `policy_namespace` | Expected interval in seconds between scheduled cron runs |
+| `cnpg_mint_policy_next_schedule_timestamp_seconds` | Gauge | `policy`, `policy_namespace` | Unix timestamp of the next upcoming scheduled cron trigger (when active and valid) |
+| `cnpg_mint_policy_next_due_timestamp_seconds` | Gauge | `policy`, `policy_namespace` | Unix timestamp when the policy's next scheduled drill completion is due |
 | `cnpg_mint_runs_total` | Counter | `policy`, `policy_namespace`, `phase`, `result` | Total completed `RecoveryRun` transitions (`succeeded` / `failed`) |
 
 > [!NOTE]
-> When recovery logs are read cleanly and contain no usable recovery timestamp (e.g., an idle database with no WAL transactions), the operator skips the RPO threshold check and omits `cnpg_mint_drill_rpo_seconds` unless `spec.verify.requireRPO: true` is set. Log-read errors fail closed whenever `rpoThreshold` or `requireRPO` is configured.
+> For idle databases with no post-backup WAL transactions, `cnpg-mint` automatically falls back to the base backup timestamp in `backup_label.old` (`rpoSource: BaseBackup`). When recovery logs are read cleanly and neither a transaction timestamp nor `backup_label.old` timestamp is present, the operator skips the RPO threshold check and omits `cnpg_mint_drill_rpo_seconds` unless `spec.verify.requireRPO: true` is set. Log-read errors fail closed whenever `rpoThreshold` or `requireRPO` is configured.
 
-A ready-to-use Prometheus Operator `PrometheusRule` example (alerting on failed drills, stale successful drills, repeated run failures, and invalid cron schedules) is provided in [examples/monitoring/prometheusrule.yaml](examples/monitoring/prometheusrule.yaml):
+A ready-to-use Prometheus Operator `PrometheusRule` example (alerting on failed drills, dynamically overdue scheduled drills via `cnpg_mint_policy_next_due_timestamp_seconds` + `staleGraceSeconds`, repeated run failures, and invalid cron schedules) is provided in [examples/monitoring/prometheusrule.yaml](examples/monitoring/prometheusrule.yaml):
 
 ```bash
 kubectl apply -f examples/monitoring/prometheusrule.yaml
@@ -233,7 +282,7 @@ kubectl apply -f examples/monitoring/prometheusrule.yaml
 - **Alpha API (`v1alpha1`)**: CRD fields and Helm values may change before `v1beta1`.
 - **CNPG-I recovery only**: `cnpg-mint` targets modern CNPG-I backup plugins (`barmancloud.cnpg.io/v1` `ObjectStore` and generic CNPG-I plugins) rather than the deprecated in-tree `barmanObjectStore` block on `Cluster`.
 - **Storage headroom**: Each active DR drill provisions a full ephemeral PVC in the quarantine namespace (`spec.recovery.storageSize`). Use `--max-concurrent` (default `1`) to bound storage and compute usage across many databases.
-- **No PII anonymization / clone distribution yet**: `v0.1` focuses strictly on DR verification (`DrillOnly`). See [ROADMAP.md](ROADMAP.md) for upcoming milestones.
+- **No PII anonymization / clone distribution yet**: `v0.2` focuses strictly on DR verification and quarantine forensics. See [ROADMAP.md](ROADMAP.md) for upcoming milestones.
 
 ## Development
 
@@ -258,8 +307,8 @@ Pushing a signed SemVer tag (`vX.Y.Z`) triggers the [release workflow](.github/w
 Verify release artifacts with the GitHub CLI:
 
 ```bash
-gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint:v0.1.5 --owner Dusyachkin
-gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint-worker:v0.1.5 --owner Dusyachkin
+gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint:v0.2.0 --owner Dusyachkin
+gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint-worker:v0.2.0 --owner Dusyachkin
 ```
 
 </details>

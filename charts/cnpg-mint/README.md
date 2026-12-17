@@ -42,11 +42,16 @@ helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
 Helm installs manifests from `crds/` only on initial `helm install` and **does not** upgrade or patch existing CustomResourceDefinitions during `helm upgrade`. Before running `helm upgrade` to a newer `v1alpha1` release, apply the updated CRDs with Server-Side Apply:
 
 ```bash
-helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.1.5 \
+helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.0 \
   | kubectl apply --server-side --force-conflicts -f -
 ```
 
 > **Note:** `--force-conflicts` transfers field ownership cleanly if the CRDs were previously installed with client-side `helm install` or `kubectl apply`. If you deploy via ArgoCD, add `ServerSideApply=true` to `spec.syncPolicy.syncOptions` so ArgoCD applies `crds/` updates during sync without hitting the 262 KiB `last-applied-configuration` annotation limit.
+
+### Upgrading from `v0.1.5`
+
+1. **Apply updated CRDs first** (adds `RecoveryRun.spec.{recoveryTarget,skipVerify,keepClusterFor}`, `rpoSource`, `status.timings`, `status.drill.assertions`, and `RecoveryPolicy.status.nextScheduleTime`). All existing `RecoveryPolicy` and `RecoveryRun` objects remain compatible.
+2. **Dynamic `CnpgMintDrillStale` grace period:** `CnpgMintDrillStale` now uses `cnpg_mint_policy_next_due_timestamp_seconds` + `metrics.prometheusRule.staleGraceSeconds` (`43200` / `12h` default), automatically adapting to daily, weekly, and monthly schedules while retaining `staleThresholdSeconds` as a fallback.
 
 ### Upgrading from `v0.1.4`
 
@@ -99,7 +104,7 @@ spec:
   sources:
     - repoURL: ghcr.io/dusyachkin/charts
       chart: cnpg-mint
-      targetRevision: 0.1.5 # Pin to the target chart version
+      targetRevision: 0.2.0 # Pin to the target chart version
       helm:
         releaseName: cnpg-mint
         valueFiles:
@@ -149,8 +154,47 @@ spec:
     assertions:
       - name: orders-non-empty
         database: orders
-        query: "SELECT EXISTS (SELECT 1 FROM orders)"
+        query: "SELECT EXISTS (SELECT 1 FROM public.orders)"
 ```
+
+## On-Demand Forensics & PITR (`RecoveryRun` Overrides)
+
+To recover a database to a specific Point-In-Time Recovery (PITR) target and retain the restored cluster in quarantine for interactive inspection, create a `RecoveryRun` with overrides:
+
+```yaml
+apiVersion: cnpg-mint.io/v1alpha1
+kind: RecoveryRun
+metadata:
+  name: orders-db-pitr-forensics
+  namespace: cnpg-mint-quarantine
+spec:
+  policyRef:
+    name: orders-db-dr
+  recoveryTarget:
+    targetTime: "2026-04-15T14:29:00Z"
+  skipVerify: true
+  keepClusterFor: 2h
+```
+
+- **SLA isolation:** Runs specifying `recoveryTarget`, `skipVerify: true`, or `keepClusterFor` are automatically excluded from `RecoveryPolicy.status.lastDrill` and `cnpg_mint_drill_*` Prometheus SLA gauges. A manual `RecoveryRun` with only `spec.policyRef` updates `lastDrill` normally.
+- **Inspecting inside quarantine (no port `5432` `NetworkPolicy` exposure required):** Read `status.clusterName` from the `RecoveryRun` and open an interactive `psql` shell directly in the primary pod:
+
+```bash
+kubectl exec -it -n cnpg-mint-quarantine <clusterName>-1 -c postgres -- psql -U postgres
+```
+
+- **Early teardown:** Delete the `RecoveryRun` to clean up the retained forensic cluster before `keepClusterFor` (`status.retainUntil`) elapses:
+
+```bash
+kubectl delete recoveryrun orders-db-pitr-forensics -n cnpg-mint-quarantine
+```
+
+## Observability (`status`, Kubernetes `Events`, and Prometheus Metrics)
+
+- **Native Kubernetes `Events`:** Emitted on `RecoveryPolicy` and `RecoveryRun` lifecycle transitions (`kubectl describe recoverypolicy`, `kubectl describe recoveryrun`).
+- **RPO source & idle database fallback:** `status.drill.rpoSource` (and `RecoveryPolicy.status.lastDrill.rpoSource`) records `Transaction` when derived from recovered WAL transaction logs, or `BaseBackup` when an idle database falls back to `backup_label.old`.
+- **Structured timings & per-assertion results:** `RecoveryRun.status.timings` reports `queueSeconds`, `restoreSeconds`, `verifySeconds`, `cleanupSeconds`, and `totalSeconds`; `status.drill.assertions` reports sanitized per-assertion `name`, `database`, `passed`, `durationMillis`, and `message` alongside `status.drill.amcheckDurationMillis`.
+- **Dynamic schedule SLA metrics:** In addition to `cnpg_mint_drill_*` and `cnpg_mint_runs_total`, the controller exports `cnpg_mint_policy_expected_interval_seconds`, `cnpg_mint_policy_next_schedule_timestamp_seconds`, and `cnpg_mint_policy_next_due_timestamp_seconds` so `CnpgMintDrillStale` adapts automatically to daily, weekly, or monthly cron schedules using `metrics.prometheusRule.staleGraceSeconds`.
 
 ## In-Cluster HTTP S3 (`ObjectStore`)
 
@@ -270,7 +314,8 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 | `metrics.prometheusRule.enabled` | Create Prometheus Operator `PrometheusRule` | `false` |
 | `metrics.prometheusRule.namespace` | Optional namespace for `PrometheusRule` | `""` |
 | `metrics.prometheusRule.additionalLabels` | Extra labels for `PrometheusRule` discovery | `{}` |
-| `metrics.prometheusRule.staleThresholdSeconds` | Age threshold in seconds before `CnpgMintDrillStale` fires | `129600` |
+| `metrics.prometheusRule.staleGraceSeconds` | Grace period in seconds after a policy's next due cron slot (`cnpg_mint_policy_next_due_timestamp_seconds`) before `CnpgMintDrillStale` fires | `43200` |
+| `metrics.prometheusRule.staleThresholdSeconds` | Fallback age threshold in seconds for `CnpgMintDrillStale` when dynamic schedule metrics are unavailable | `129600` |
 | `metrics.prometheusRule.additionalRules` | Extra alerting/recording rules appended to the `PrometheusRule` group | `[]` |
 
 ### Quarantine NetworkPolicies
