@@ -466,9 +466,13 @@ type DrillSummary struct {
 	// +optional
 	RTOSeconds *int64 `json:"rtoSeconds,omitempty"`
 
-	// rpoSeconds is the measured technical RPO in seconds (nil if no transactions after base backup).
+	// rpoSeconds is the measured technical RPO in seconds (nil if neither transaction nor base backup timestamp is available).
 	// +optional
 	RPOSeconds *int64 `json:"rpoSeconds,omitempty"`
+
+	// rpoSource identifies whether rpoSeconds came from a recovered Transaction or BaseBackup metadata.
+	// +optional
+	RPOSource RPOSource `json:"rpoSource,omitempty"`
 
 	// message is a sanitized summary without raw PII or Postgres DETAIL.
 	// +optional
@@ -484,6 +488,10 @@ type RecoveryPolicyStatus struct {
 	// lastScheduledTime is the last time a cron RecoveryRun was scheduled.
 	// +optional
 	LastScheduledTime *metav1.Time `json:"lastScheduledTime,omitempty"`
+
+	// nextScheduleTime is the next upcoming UTC cron execution time when active and valid.
+	// +optional
+	NextScheduleTime *metav1.Time `json:"nextScheduleTime,omitempty"`
 
 	// lastDrill holds the latest completed drill summary (source of truth for Prometheus collector).
 	// +optional

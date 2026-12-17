@@ -737,9 +737,16 @@ spec:
                     type: boolean
                   rpoSeconds:
                     description: rpoSeconds is the measured technical RPO in seconds
-                      (nil if no transactions after base backup).
+                      (nil if neither transaction nor base backup timestamp is available).
                     format: int64
                     type: integer
+                  rpoSource:
+                    description: rpoSource identifies whether rpoSeconds came from
+                      a recovered Transaction or BaseBackup metadata.
+                    enum:
+                    - Transaction
+                    - BaseBackup
+                    type: string
                   rtoSeconds:
                     description: rtoSeconds is the measured recovery time in seconds.
                     format: int64
@@ -753,6 +760,11 @@ spec:
               lastScheduledTime:
                 description: lastScheduledTime is the last time a cron RecoveryRun
                   was scheduled.
+                format: date-time
+                type: string
+              nextScheduleTime:
+                description: nextScheduleTime is the next upcoming UTC cron execution
+                  time when active and valid.
                 format: date-time
                 type: string
               observedGeneration:
