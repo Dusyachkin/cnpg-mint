@@ -91,6 +91,12 @@ func BuildQuarantineCluster(
 		}
 	}
 
+	effectiveTarget := policy.Spec.Source.RecoveryTarget
+	if run.Spec.RecoveryTarget != nil {
+		effectiveTarget = run.Spec.RecoveryTarget
+	}
+	verifyEnabled := policy.Spec.Verify.IsEnabled() && !run.Spec.SkipVerify
+
 	cluster := &cnpgv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      clusterName,
@@ -105,7 +111,7 @@ func BuildQuarantineCluster(
 			ImageName:             policy.Spec.Recovery.ImageName,
 			ImagePullSecrets:      imagePullSecrets,
 			EnablePDB:             new(false),
-			EnableSuperuserAccess: new(policy.Spec.Verify.IsEnabled()),
+			EnableSuperuserAccess: new(verifyEnabled),
 			StorageConfiguration:  storageCfg,
 			Resources:             *policy.Spec.Recovery.Resources.DeepCopy(),
 			Affinity:              affinity,
@@ -113,7 +119,7 @@ func BuildQuarantineCluster(
 			Bootstrap: &cnpgv1.BootstrapConfiguration{
 				Recovery: &cnpgv1.BootstrapRecovery{
 					Source:         originExternalClusterName,
-					RecoveryTarget: buildRecoveryTarget(policy.Spec.Source.RecoveryTarget),
+					RecoveryTarget: buildRecoveryTarget(effectiveTarget),
 				},
 			},
 			ExternalClusters: []cnpgv1.ExternalCluster{

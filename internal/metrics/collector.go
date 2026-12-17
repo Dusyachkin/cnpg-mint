@@ -36,13 +36,16 @@ func RecordRunResult(policy, policyNamespace, phase, result string) {
 type DrillCollector struct {
 	reader client.Reader
 
-	drillStatusDesc         *prometheus.Desc
-	drillLastSuccessDesc    *prometheus.Desc
-	drillRTODesc            *prometheus.Desc
-	drillRPODesc            *prometheus.Desc
-	policyScheduleValidDesc *prometheus.Desc
-	policySuspendedDesc     *prometheus.Desc
-	policyCreatedDesc       *prometheus.Desc
+	drillStatusDesc            *prometheus.Desc
+	drillLastSuccessDesc       *prometheus.Desc
+	drillRTODesc               *prometheus.Desc
+	drillRPODesc               *prometheus.Desc
+	policyScheduleValidDesc    *prometheus.Desc
+	policySuspendedDesc        *prometheus.Desc
+	policyCreatedDesc          *prometheus.Desc
+	policyExpectedIntervalDesc *prometheus.Desc
+	policyNextScheduleDesc     *prometheus.Desc
+	policyNextDueDesc          *prometheus.Desc
 }
 
 // NewDrillCollector creates a DrillCollector backed by the provided client.Reader.
@@ -92,6 +95,24 @@ func NewDrillCollector(reader client.Reader) *DrillCollector {
 			labels,
 			nil,
 		),
+		policyExpectedIntervalDesc: prometheus.NewDesc(
+			"cnpg_mint_policy_expected_interval_seconds",
+			"Expected interval in seconds between scheduled DR drills for the RecoveryPolicy.",
+			labels,
+			nil,
+		),
+		policyNextScheduleDesc: prometheus.NewDesc(
+			"cnpg_mint_policy_next_schedule_timestamp_seconds",
+			"Unix timestamp in seconds of the next scheduled RecoveryRun for an active RecoveryPolicy.",
+			labels,
+			nil,
+		),
+		policyNextDueDesc: prometheus.NewDesc(
+			"cnpg_mint_policy_next_due_timestamp_seconds",
+			"Unix timestamp in seconds when the next successful DR drill is due for an active RecoveryPolicy.",
+			labels,
+			nil,
+		),
 	}
 }
 
@@ -104,6 +125,9 @@ func (c *DrillCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.policyScheduleValidDesc
 	ch <- c.policySuspendedDesc
 	ch <- c.policyCreatedDesc
+	ch <- c.policyExpectedIntervalDesc
+	ch <- c.policyNextScheduleDesc
+	ch <- c.policyNextDueDesc
 }
 
 // Collect lists all RecoveryPolicy resources from the cache and emits policy-level gauges
@@ -151,6 +175,35 @@ func (c *DrillCollector) Collect(ch chan<- prometheus.Metric) {
 				c.policyCreatedDesc,
 				prometheus.GaugeValue,
 				float64(policy.CreationTimestamp.Unix()),
+				policy.Name,
+				policy.Namespace,
+			)
+		}
+
+		schedMetrics := ComputeScheduleMetrics(policy)
+		if schedMetrics.HasExpectedInterval {
+			ch <- prometheus.MustNewConstMetric(
+				c.policyExpectedIntervalDesc,
+				prometheus.GaugeValue,
+				schedMetrics.ExpectedIntervalSeconds,
+				policy.Name,
+				policy.Namespace,
+			)
+		}
+		if schedMetrics.HasNextSchedule {
+			ch <- prometheus.MustNewConstMetric(
+				c.policyNextScheduleDesc,
+				prometheus.GaugeValue,
+				schedMetrics.NextScheduleTimestamp,
+				policy.Name,
+				policy.Namespace,
+			)
+		}
+		if schedMetrics.HasNextDue {
+			ch <- prometheus.MustNewConstMetric(
+				c.policyNextDueDesc,
+				prometheus.GaugeValue,
+				schedMetrics.NextDueTimestamp,
 				policy.Name,
 				policy.Namespace,
 			)

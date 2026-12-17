@@ -444,19 +444,24 @@ func TestBuildQuarantineCluster_ImagePullSecretsAndTolerations(t *testing.T) {
 
 func TestBuildQuarantineCluster_EnableSuperuserAccess(t *testing.T) {
 	cases := []struct {
-		name    string
-		enabled *bool
-		want    bool
+		name       string
+		enabled    *bool
+		skipVerify bool
+		want       bool
 	}{
-		{name: "nil defaults to true", enabled: nil, want: true},
-		{name: "explicit true", enabled: new(true), want: true},
-		{name: "explicit false", enabled: new(false), want: false},
+		{name: "nil defaults to true", enabled: nil, skipVerify: false, want: true},
+		{name: "explicit true", enabled: new(true), skipVerify: false, want: true},
+		{name: "explicit false", enabled: new(false), skipVerify: false, want: false},
+		{name: "skipVerify overrides nil verify.enabled", enabled: nil, skipVerify: true, want: false},
+		{name: "skipVerify overrides explicit true verify.enabled", enabled: new(true), skipVerify: true, want: false},
+		{name: "skipVerify with explicit false verify.enabled", enabled: new(false), skipVerify: true, want: false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			policy, run := basePolicyAndRun()
 			policy.Spec.Verify.Enabled = tc.enabled
+			run.Spec.SkipVerify = tc.skipVerify
 
 			cluster, err := BuildQuarantineCluster(policy, run, "mint-superuser-test")
 			if err != nil {
@@ -464,6 +469,88 @@ func TestBuildQuarantineCluster_EnableSuperuserAccess(t *testing.T) {
 			}
 			if cluster.Spec.EnableSuperuserAccess == nil || *cluster.Spec.EnableSuperuserAccess != tc.want {
 				t.Errorf("EnableSuperuserAccess = %v, want %v", cluster.Spec.EnableSuperuserAccess, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildQuarantineCluster_RecoveryTargetOverride(t *testing.T) {
+	const (
+		policyBackupID   = "20261211T000000"
+		policyTargetTime = "2026-12-11T02:00:00Z"
+		runTargetTime    = "2026-12-11T01:15:00Z"
+	)
+
+	cases := []struct {
+		name         string
+		policyTarget *v1alpha1.RecoveryTargetSpec
+		runTarget    *v1alpha1.RecoveryTargetSpec
+		wantTarget   *cnpgv1.RecoveryTarget
+	}{
+		{
+			name:         "both nil leaves recoveryTarget nil",
+			policyTarget: nil,
+			runTarget:    nil,
+			wantTarget:   nil,
+		},
+		{
+			name: "nil run recoveryTarget preserves policy recoveryTarget",
+			policyTarget: &v1alpha1.RecoveryTargetSpec{
+				BackupID:   policyBackupID,
+				TargetTime: policyTargetTime,
+				Exclusive:  new(true),
+			},
+			runTarget: nil,
+			wantTarget: &cnpgv1.RecoveryTarget{
+				BackupID:   policyBackupID,
+				TargetTime: policyTargetTime,
+				Exclusive:  new(true),
+			},
+		},
+		{
+			name:         "run recoveryTarget overrides nil policy recoveryTarget",
+			policyTarget: nil,
+			runTarget: &v1alpha1.RecoveryTargetSpec{
+				TargetTime: runTargetTime,
+				TargetTLI:  "2",
+			},
+			wantTarget: &cnpgv1.RecoveryTarget{
+				TargetTime: runTargetTime,
+				TargetTLI:  "2",
+			},
+		},
+		{
+			name: "run recoveryTarget overrides non-nil policy recoveryTarget",
+			policyTarget: &v1alpha1.RecoveryTargetSpec{
+				BackupID:   policyBackupID,
+				TargetTime: policyTargetTime,
+				Exclusive:  new(true),
+			},
+			runTarget: &v1alpha1.RecoveryTargetSpec{
+				TargetLSN: "0/2A00000",
+				Exclusive: new(false),
+			},
+			wantTarget: &cnpgv1.RecoveryTarget{
+				TargetLSN: "0/2A00000",
+				Exclusive: new(false),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy, run := basePolicyAndRun()
+			policy.Spec.Source.RecoveryTarget = tc.policyTarget
+			run.Spec.RecoveryTarget = tc.runTarget
+
+			cluster, err := BuildQuarantineCluster(policy, run, "mint-target-override")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			got := cluster.Spec.Bootstrap.Recovery.RecoveryTarget
+			if !reflect.DeepEqual(got, tc.wantTarget) {
+				t.Errorf("RecoveryTarget = %+v, want %+v", got, tc.wantTarget)
 			}
 		})
 	}
