@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -20,6 +21,7 @@ import (
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
+	"github.com/Dusyachkin/cnpg-mint/internal/rpo"
 )
 
 const (
@@ -38,6 +40,7 @@ const (
 	defaultAmcheckJobs    int32 = 2
 	maxAmcheckStderrBytes int   = 256
 	maxGeneralErrBytes    int   = 200
+	minBoundedMsgBudget   int   = 256
 )
 
 // Config is the verify-worker input contract passed via MINT_VERIFY_CONFIG.
@@ -56,10 +59,13 @@ type AmcheckConfig struct {
 
 // Result is the verify-worker output contract written to /dev/termination-log.
 type Result struct {
-	Passed           bool   `json:"passed"`
-	AmcheckPassed    bool   `json:"amcheckPassed"`
-	AssertionsPassed bool   `json:"assertionsPassed"`
-	Message          string `json:"message"`
+	Passed                bool                       `json:"passed"`
+	AmcheckPassed         bool                       `json:"amcheckPassed"`
+	AssertionsPassed      bool                       `json:"assertionsPassed"`
+	AmcheckDurationMillis *int64                     `json:"amcheckDurationMillis,omitempty"`
+	Assertions            []v1alpha1.AssertionResult `json:"assertions,omitempty"`
+	BaseBackupTime        *time.Time                 `json:"baseBackupTime,omitempty"`
+	Message               string                     `json:"message"`
 }
 
 // ExecFunc executes an external command, returning captured stderr, exit code, and error.
@@ -67,6 +73,9 @@ type ExecFunc func(ctx context.Context, name string, args ...string) (stderr []b
 
 // AssertionFunc executes a single read-only SQL assertion against PostgreSQL.
 type AssertionFunc func(ctx context.Context, assertion v1alpha1.SQLAssertion, statementTimeout time.Duration) error
+
+// BackupLabelFunc reads the base backup timestamp from PostgreSQL's backup_label.old metadata.
+type BackupLabelFunc func(ctx context.Context) (*time.Time, error)
 
 // DefaultExec runs a command via os/exec, discarding stdout so raw row data is never captured.
 func DefaultExec(ctx context.Context, name string, args ...string) ([]byte, int, error) {
@@ -180,21 +189,77 @@ func evaluateAssertionRows(rows pgx.Rows) error {
 	return nil
 }
 
-// Runner orchestrates pg_amcheck and SQL assertions for a verification job.
-type Runner struct {
-	Config    Config
-	Exec      ExecFunc
-	Executor  AssertionFunc
-	WaitReady func(ctx context.Context) error
+// ReadPGBackupLabelTime connects to the "postgres" database using PG* environment
+// variables, opens a READ ONLY transaction with a 5s statement_timeout, and reads
+// backup_label.old via pg_read_file(..., missing_ok => true) to extract the base
+// backup timestamp. It never includes raw file contents in returned errors.
+func ReadPGBackupLabelTime(ctx context.Context) (*time.Time, error) {
+	connCfg, err := pgx.ParseConfig("")
+	if err != nil {
+		return nil, fmt.Errorf("parse postgres config: %w", err)
+	}
+	connCfg.Database = "postgres"
+	if connCfg.ConnectTimeout == 0 {
+		connCfg.ConnectTimeout = 10 * time.Second
+	}
+
+	conn, err := pgx.ConnectConfig(ctx, connCfg)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = conn.Close(cleanupCtx)
+	}()
+
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanupCtx)
+	}()
+
+	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '5000ms'"); err != nil {
+		return nil, err
+	}
+
+	var raw *string
+	if err := tx.QueryRow(ctx, "SELECT pg_read_file('backup_label.old', 0, 8192, true)").Scan(&raw); err != nil {
+		return nil, err
+	}
+	if raw == nil || *raw == "" {
+		return nil, nil
+	}
+
+	ts, ok := rpo.ParseBackupLabelTimestamp(*raw)
+	if !ok {
+		return nil, nil
+	}
+	utc := ts.UTC()
+	return &utc, nil
 }
 
-// NewRunner constructs a Runner with default command, pgx, and readiness wait executors.
+// Runner orchestrates pg_amcheck and SQL assertions for a verification job.
+type Runner struct {
+	Config            Config
+	Exec              ExecFunc
+	Executor          AssertionFunc
+	WaitReady         func(ctx context.Context) error
+	BackupLabelReader BackupLabelFunc
+}
+
+// NewRunner constructs a Runner with default command, pgx, backup_label, and readiness wait executors.
 func NewRunner(cfg Config) *Runner {
 	return &Runner{
-		Config:    cfg,
-		Exec:      DefaultExec,
-		Executor:  ExecutePGXAssertion,
-		WaitReady: DefaultWaitReady,
+		Config:            cfg,
+		Exec:              DefaultExec,
+		Executor:          ExecutePGXAssertion,
+		WaitReady:         DefaultWaitReady,
+		BackupLabelReader: ReadPGBackupLabelTime,
 	}
 }
 
@@ -273,16 +338,27 @@ func (r *Runner) Run(ctx context.Context) Result {
 		}
 	}
 
+	if r.BackupLabelReader != nil {
+		if ts, err := r.BackupLabelReader(ctx); err == nil && ts != nil && !ts.IsZero() {
+			utc := ts.UTC()
+			res.BaseBackupTime = &utc
+		}
+	}
+
 	var failures []string
 
 	// 1. Run SQL assertions first for fast feedback on data integrity.
-	if errMsgs := r.runAssertions(ctx); len(errMsgs) > 0 {
+	assertionResults, errMsgs := r.runAssertions(ctx)
+	res.Assertions = assertionResults
+	if len(errMsgs) > 0 {
 		res.AssertionsPassed = false
 		failures = append(failures, errMsgs...)
 	}
 
 	// 2. Run pg_amcheck.
-	if errMsg := r.runAmcheck(ctx); errMsg != "" {
+	amcheckDur, errMsg := r.runAmcheck(ctx)
+	res.AmcheckDurationMillis = amcheckDur
+	if errMsg != "" {
 		res.AmcheckPassed = false
 		failures = append(failures, errMsg)
 	}
@@ -296,16 +372,16 @@ func (r *Runner) Run(ctx context.Context) Result {
 	return res
 }
 
-func (r *Runner) runAmcheck(ctx context.Context) string {
+func (r *Runner) runAmcheck(ctx context.Context) (*int64, string) {
 	mode := r.Config.Amcheck.Mode
 	if mode == "" {
 		mode = v1alpha1.AmcheckModeBtree
 	}
 	if mode == v1alpha1.AmcheckModeNone {
-		return ""
+		return nil, ""
 	}
 	if mode != v1alpha1.AmcheckModeBtree && mode != v1alpha1.AmcheckModeHeapAllIndexed {
-		return fmt.Sprintf("invalid amcheck mode %q", sanitizeShortText(string(mode), 32))
+		return nil, fmt.Sprintf("invalid amcheck mode %q", sanitizeShortText(string(mode), 32))
 	}
 
 	args := buildAmcheckArgs(mode, r.Config.Amcheck.Jobs, r.Config.Amcheck.ExcludeDatabases)
@@ -315,11 +391,13 @@ func (r *Runner) runAmcheck(ctx context.Context) string {
 		execFn = DefaultExec
 	}
 
+	start := time.Now()
 	stderr, exitCode, err := execFn(ctx, "pg_amcheck", args...)
+	dur := max(int64(0), time.Since(start).Milliseconds())
 	if err != nil {
-		return sanitizeAmcheckError(exitCode, stderr, err)
+		return &dur, sanitizeAmcheckError(exitCode, stderr, err)
 	}
-	return ""
+	return &dur, ""
 }
 
 func buildAmcheckArgs(mode v1alpha1.AmcheckMode, jobs int32, excludeDatabases []string) []string {
@@ -343,14 +421,14 @@ func buildAmcheckArgs(mode v1alpha1.AmcheckMode, jobs int32, excludeDatabases []
 	return args
 }
 
-func (r *Runner) runAssertions(ctx context.Context) []string {
+func (r *Runner) runAssertions(ctx context.Context) ([]v1alpha1.AssertionResult, []string) {
 	if len(r.Config.Assertions) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	timeout, err := validateStatementTimeout(r.Config.StatementTimeout)
 	if err != nil {
-		return []string{fmt.Sprintf("invalid statementTimeout: %s", sanitizeShortText(err.Error(), maxGeneralErrBytes))}
+		return nil, []string{fmt.Sprintf("invalid statementTimeout: %s", sanitizeShortText(err.Error(), maxGeneralErrBytes))}
 	}
 
 	executor := r.Executor
@@ -358,17 +436,42 @@ func (r *Runner) runAssertions(ctx context.Context) []string {
 		executor = ExecutePGXAssertion
 	}
 
+	results := make([]v1alpha1.AssertionResult, 0, len(r.Config.Assertions))
 	var failures []string
 	for _, assertion := range r.Config.Assertions {
 		if assertion.Name == "" || assertion.Database == "" || assertion.Query == "" {
+			results = append(results, v1alpha1.AssertionResult{
+				Name:           assertion.Name,
+				Database:       assertion.Database,
+				Passed:         false,
+				DurationMillis: 0,
+				Message:        "invalid assertion config",
+			})
 			failures = append(failures, fmt.Sprintf("assertion %q failed: invalid assertion config", assertion.Name))
 			continue
 		}
-		if err := executor(ctx, assertion, timeout); err != nil {
-			failures = append(failures, sanitizeAssertionError(assertion.Name, err))
+		start := time.Now()
+		execErr := executor(ctx, assertion, timeout)
+		dur := max(int64(0), time.Since(start).Milliseconds())
+		if execErr != nil {
+			results = append(results, v1alpha1.AssertionResult{
+				Name:           assertion.Name,
+				Database:       assertion.Database,
+				Passed:         false,
+				DurationMillis: dur,
+				Message:        sanitizeAssertionReason(execErr),
+			})
+			failures = append(failures, sanitizeAssertionError(assertion.Name, execErr))
+			continue
 		}
+		results = append(results, v1alpha1.AssertionResult{
+			Name:           assertion.Name,
+			Database:       assertion.Database,
+			Passed:         true,
+			DurationMillis: dur,
+		})
 	}
-	return failures
+	return results, failures
 }
 
 func validateStatementTimeout(raw string) (time.Duration, error) {
@@ -396,13 +499,19 @@ func sanitizeConnectError(err error) string {
 	return sanitizeShortText(err.Error(), maxGeneralErrBytes)
 }
 
+// sanitizeAssertionReason formats an assertion error reason without leaking PII, Postgres DETAIL, or column values.
+// For *pgconn.PgError it records ONLY the SQLSTATE code.
+func sanitizeAssertionReason(err error) string {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		return "SQLSTATE " + pgErr.Code
+	}
+	return sanitizeShortText(err.Error(), maxGeneralErrBytes)
+}
+
 // sanitizeAssertionError formats assertion failures without leaking PII, Postgres DETAIL, or column values.
 // For *pgconn.PgError it records ONLY the assertion name and SQLSTATE code.
 func sanitizeAssertionError(name string, err error) string {
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
-		return fmt.Sprintf("assertion %q failed: SQLSTATE %s", name, pgErr.Code)
-	}
-	return fmt.Sprintf("assertion %q failed: %s", name, sanitizeShortText(err.Error(), maxGeneralErrBytes))
+	return fmt.Sprintf("assertion %q failed: %s", name, sanitizeAssertionReason(err))
 }
 
 // sanitizeAmcheckError formats pg_amcheck errors with exit code and a short, PII-stripped stderr excerpt.
@@ -475,46 +584,164 @@ func WriteTerminationResult(path string, res Result) error {
 }
 
 func marshalBoundedResult(res Result, maxBytes int) ([]byte, error) {
-	data, err := json.Marshal(res)
+	// Step A & B: try full Result first, then binary-search truncate res.Message.
+	if encoded, ok, err := fitMessage(res, res.Message, maxBytes); err != nil || ok {
+		return encoded, err
+	}
+
+	// Step C: res.Assertions exceeds maxBytes even with a minimal top-level Message.
+	if kept := selectBoundedAssertions(res, maxBytes); len(kept) > 0 {
+		candidate := res
+		candidate.Assertions = kept
+		if encoded, ok, err := fitMessage(candidate, res.Message, maxBytes); err != nil || ok {
+			return encoded, err
+		}
+		candidate.Message = ""
+		if encoded, err := json.Marshal(candidate); err == nil && len(encoded) <= maxBytes {
+			return encoded, nil
+		}
+	}
+
+	// Final fallback: drop per-assertion slice and binary-search top-level Message.
+	fallback := res
+	fallback.Assertions = nil
+	if encoded, ok, err := fitMessage(fallback, res.Message, maxBytes); err != nil || ok {
+		return encoded, err
+	}
+
+	fallback.Message = ""
+	return json.Marshal(fallback)
+}
+
+// selectBoundedAssertions prioritizes failed assertions ahead of passed assertions,
+// strips per-item messages on excess failures if needed, and shrinks the slice to fit maxBytes.
+func selectBoundedAssertions(res Result, maxBytes int) []v1alpha1.AssertionResult {
+	if len(res.Assertions) == 0 {
+		return nil
+	}
+	prioritized, numFailed := prioritizeFailedAssertions(res.Assertions)
+	minMsg := boundedMessageSeed(res.Message, minBoundedMsgBudget)
+	k := maxFittingAssertions(res, prioritized, minMsg, maxBytes)
+	kept := prioritized[:k]
+
+	if numFailed > 0 && k < numFailed {
+		if kNoMsg := maxFittingAssertions(res, prioritized[:numFailed], "", maxBytes); kNoMsg > k {
+			k = kNoMsg
+			kept = prioritized[:k]
+		}
+	}
+	if numFailed > 0 && k < numFailed {
+		compact := slices.Clone(prioritized[:numFailed])
+		for i := max(1, k/2); i < len(compact); i++ {
+			compact[i].Message = ""
+		}
+		if kCompact := maxFittingAssertions(res, compact, "", maxBytes); kCompact > k {
+			kept = compact[:kCompact]
+		}
+	}
+	if len(kept) == 0 {
+		if kAny := maxFittingAssertions(res, prioritized, "", maxBytes); kAny > 0 {
+			kept = prioritized[:kAny]
+		}
+	}
+	return kept
+}
+
+func prioritizeFailedAssertions(assertions []v1alpha1.AssertionResult) ([]v1alpha1.AssertionResult, int) {
+	prioritized := make([]v1alpha1.AssertionResult, 0, len(assertions))
+	numFailed := 0
+	for _, a := range assertions {
+		if !a.Passed {
+			prioritized = append(prioritized, a)
+			numFailed++
+		}
+	}
+	for _, a := range assertions {
+		if a.Passed {
+			prioritized = append(prioritized, a)
+		}
+	}
+	return prioritized, numFailed
+}
+
+func fitMessage(candidate Result, origMsg string, maxBytes int) ([]byte, bool, error) {
+	candidate.Message = origMsg
+	full, err := json.Marshal(candidate)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if len(data) <= maxBytes {
-		return data, nil
+	if len(full) <= maxBytes {
+		return full, true, nil
+	}
+	if origMsg == "" {
+		return nil, false, nil
 	}
 
-	// Binary search the longest UTF-8 prefix of res.Message that fits within maxBytes when JSON-encoded.
-	orig := res.Message
-	low, high := 0, len(orig)
-	var best []byte
+	candidate.Message = "..."
+	minTrunc, err := json.Marshal(candidate)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(minTrunc) > maxBytes {
+		return nil, false, nil
+	}
 
+	low, high := 0, len(origMsg)-1
+	best := minTrunc
 	for low <= high {
-		mid := (low + high) / 2
+		mid := low + (high-low)/2
 		cut := mid
-		for cut > 0 && !utf8.RuneStart(orig[cut]) {
+		for cut > 0 && !utf8.RuneStart(origMsg[cut]) {
 			cut--
 		}
-		candidate := res
-		if cut < len(orig) {
-			candidate.Message = orig[:cut] + "..."
-		} else {
-			candidate.Message = orig[:cut]
-		}
+		candidate.Message = origMsg[:cut] + "..."
 		encoded, err := json.Marshal(candidate)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if len(encoded) <= maxBytes {
 			best = encoded
 			low = mid + 1
 		} else {
+			high = cut - 1
+		}
+	}
+	return best, true, nil
+}
+
+func maxFittingAssertions(
+	base Result,
+	items []v1alpha1.AssertionResult,
+	msgSeed string,
+	maxBytes int,
+) int {
+	low, high := 1, len(items)
+	best := 0
+	for low <= high {
+		mid := low + (high-low)/2
+		candidate := base
+		candidate.Assertions = items[:mid]
+		candidate.Message = msgSeed
+		encoded, err := json.Marshal(candidate)
+		if err != nil {
+			return best
+		}
+		if len(encoded) <= maxBytes {
+			best = mid
+			low = mid + 1
+		} else {
 			high = mid - 1
 		}
 	}
+	return best
+}
 
-	if best == nil {
-		res.Message = ""
-		return json.Marshal(res)
+func boundedMessageSeed(msg string, budget int) string {
+	if len(msg) <= budget {
+		return msg
 	}
-	return best, nil
+	if budget <= 3 {
+		return naming.TruncateUTF8(msg, budget)
+	}
+	return naming.TruncateUTF8(msg, budget-3) + "..."
 }

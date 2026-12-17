@@ -494,8 +494,12 @@ spec:
                           minLength: 1
                           type: string
                         query:
-                          description: query must return exactly 1 row with 1 boolean
-                            column equal to true.
+                          description: |-
+                            query must return exactly 1 row with 1 non-null boolean column equal to true.
+                            Each assertion runs in its own READ ONLY transaction with a 30s statement_timeout
+                            against a cold post-recovery cache. Prefer O(1) checks such as
+                            "SELECT EXISTS (SELECT 1 FROM schema.table)" over "SELECT count(*) > 0",
+                            schema-qualify table names, and wrap aggregates with COALESCE(..., false).
                           minLength: 1
                           type: string
                       required:
@@ -733,9 +737,16 @@ spec:
                     type: boolean
                   rpoSeconds:
                     description: rpoSeconds is the measured technical RPO in seconds
-                      (nil if no transactions after base backup).
+                      (nil if neither transaction nor base backup timestamp is available).
                     format: int64
                     type: integer
+                  rpoSource:
+                    description: rpoSource identifies whether rpoSeconds came from
+                      a recovered Transaction or BaseBackup metadata.
+                    enum:
+                    - Transaction
+                    - BaseBackup
+                    type: string
                   rtoSeconds:
                     description: rtoSeconds is the measured recovery time in seconds.
                     format: int64
@@ -749,6 +760,11 @@ spec:
               lastScheduledTime:
                 description: lastScheduledTime is the last time a cron RecoveryRun
                   was scheduled.
+                format: date-time
+                type: string
+              nextScheduleTime:
+                description: nextScheduleTime is the next upcoming UTC cron execution
+                  time when active and valid.
                 format: date-time
                 type: string
               observedGeneration:

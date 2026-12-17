@@ -13,6 +13,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -287,11 +288,12 @@ func TestHelmChart_ServiceMonitorAndPrometheusRule(t *testing.T) {
 		}
 	})
 
-	t.Run("enabled renders honorLabels and properly escaped PrometheusRule with int64 threshold", func(t *testing.T) {
+	t.Run("enabled renders honorLabels and properly escaped PrometheusRule with int64 thresholds", func(t *testing.T) {
 		rendered := renderChart(t,
 			"--set", "metrics.serviceMonitor.enabled=true",
 			"--set", "metrics.serviceMonitor.honorLabels=true",
 			"--set", "metrics.prometheusRule.enabled=true",
+			"--set", "metrics.prometheusRule.staleGraceSeconds=1728000",
 			"--set", "metrics.prometheusRule.staleThresholdSeconds=1209600",
 		)
 
@@ -328,12 +330,14 @@ func TestHelmChart_ServiceMonitorAndPrometheusRule(t *testing.T) {
 			"{{ $labels.policy }}",
 			"{{ $labels.phase }}",
 			`{{ $value | printf "%.0f" }}`,
+			"cnpg_mint_policy_next_due_timestamp_seconds) > 1728000",
 			"> 1209600",
-			"more than 1209600 seconds",
+			"more than the 1728000s grace window",
 			"CNPG DR verification runs failed in the last 24h ({{ $labels.policy_namespace }}/{{ $labels.policy }})",
 			"RecoveryPolicy {{ $labels.policy }} in namespace {{ $labels.policy_namespace }} recorded",
 			"CnpgMintScheduleInvalid",
 			"cnpg_mint_policy_schedule_valid == 0",
+			"cnpg_mint_policy_schedule_valid == 1",
 			"cnpg_mint_policy_created_timestamp_seconds",
 			"cnpg_mint_policy_suspended == 0",
 		} {
@@ -344,6 +348,7 @@ func TestHelmChart_ServiceMonitorAndPrometheusRule(t *testing.T) {
 		for _, forbidden := range []string{
 			"{{ $labels.namespace }}",
 			"1.2096e+06",
+			"1.728e+06",
 		} {
 			if strings.Contains(rendered, forbidden) {
 				t.Errorf("rendered PrometheusRule must not contain %q", forbidden)
@@ -575,4 +580,72 @@ func TestHelmChart_QuarantineNetworkPolicies_MetricsIngressAndApiPorts(t *testin
 		pgNP := requirePolicy(t, policies, pgPolicyName)
 		assertEgressRuleCountAndAPIPorts(t, pgNP, pgPolicyName+" legacy", 6443)
 	})
+}
+
+func TestHelmChart_RBACNamespaceScopedEvents(t *testing.T) {
+	rendered := renderChart(t)
+	var foundManagerRole, coreEventsOK, eventsV1OK bool
+
+	for _, raw := range decodeManifests(t, rendered) {
+		switch raw.GetKind() {
+		case "Role":
+			if raw.GetName() == "cnpg-mint-manager-role" {
+				foundManagerRole = true
+				coreEventsOK, eventsV1OK = checkManagerEventsRole(t, raw)
+			}
+		case "ClusterRole":
+			assertNoDataOrEventClusterRole(t, raw)
+		}
+	}
+
+	if !foundManagerRole {
+		t.Fatal("expected Role cnpg-mint-manager-role to be rendered")
+	}
+	if !coreEventsOK || !eventsV1OK {
+		t.Errorf("manager Role events coverage: core=%v events.k8s.io=%v, want both true", coreEventsOK, eventsV1OK)
+	}
+}
+
+func checkManagerEventsRole(t *testing.T, raw unstructured.Unstructured) (bool, bool) {
+	t.Helper()
+
+	data, err := raw.MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshal Role JSON: %v", err)
+	}
+	var role rbacv1.Role
+	if err := yaml.Unmarshal(data, &role); err != nil {
+		t.Fatalf("unmarshal Role: %v", err)
+	}
+
+	var coreOK, eventsV1OK bool
+	for _, rule := range role.Rules {
+		if !slices.Contains(rule.Resources, "events") {
+			continue
+		}
+		if !slices.Equal(rule.Verbs, []string{"create", "patch"}) {
+			t.Errorf("events rule verbs = %v, want [create patch]", rule.Verbs)
+		}
+		coreOK = coreOK || slices.Contains(rule.APIGroups, "")
+		eventsV1OK = eventsV1OK || slices.Contains(rule.APIGroups, "events.k8s.io")
+	}
+	return coreOK, eventsV1OK
+}
+
+func assertNoDataOrEventClusterRole(t *testing.T, raw unstructured.Unstructured) {
+	t.Helper()
+
+	data, err := raw.MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshal ClusterRole JSON: %v", err)
+	}
+	var cr rbacv1.ClusterRole
+	if err := yaml.Unmarshal(data, &cr); err != nil {
+		t.Fatalf("unmarshal ClusterRole: %v", err)
+	}
+	for _, rule := range cr.Rules {
+		if slices.Contains(rule.Resources, "secrets") || slices.Contains(rule.Resources, "events") {
+			t.Errorf("ClusterRole %s must not grant permissions on secrets or events: %+v", cr.Name, rule)
+		}
+	}
 }

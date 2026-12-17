@@ -20,6 +20,14 @@ rules:
   verbs:
   - get
 - apiGroups:
+  - ""
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
   - batch
   resources:
   - jobs

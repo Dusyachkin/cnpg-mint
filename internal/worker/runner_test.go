@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -471,5 +473,423 @@ func TestRunner_WaitReadyPgErrorSanitization(t *testing.T) {
 	}
 	if strings.Contains(res.Message, "secret_alice") || strings.Contains(res.Message, "secret_token") {
 		t.Fatalf("sensitive PgError fields leaked into message: %q", res.Message)
+	}
+}
+
+func TestNewRunner_SetsDefaults(t *testing.T) {
+	r := NewRunner(Config{Amcheck: AmcheckConfig{Mode: v1alpha1.AmcheckModeBtree}})
+	if r.Exec == nil || r.Executor == nil || r.WaitReady == nil || r.BackupLabelReader == nil {
+		t.Fatalf("expected all default callbacks populated on NewRunner, got %+v", r)
+	}
+}
+
+func TestRunner_PerAssertionResults(t *testing.T) {
+	const (
+		testAppDB          = "app"
+		testDB1            = "db1"
+		assertA1           = "a1"
+		missingTableAssert = "missing_table"
+		rowContractAssert  = "row_contract"
+		selectTrueQuery    = "SELECT true"
+	)
+
+	tests := []struct {
+		name              string
+		statementTimeout  string
+		assertions        []v1alpha1.SQLAssertion
+		errsByName        map[string]error
+		wantPassed        bool
+		wantAssertionsNil bool
+		wantResults       []v1alpha1.AssertionResult
+		wantMsgContains   []string
+		forbidSubstrings  []string
+	}{
+		{
+			name:             "mixed passed and failed assertions with SQLSTATE and contract sanitization",
+			statementTimeout: "10s",
+			assertions: []v1alpha1.SQLAssertion{
+				{Name: "orders_exist", Database: testAppDB, Query: "SELECT count(*) > 0 FROM orders"},
+				{Name: missingTableAssert, Database: "billing", Query: "SELECT true FROM secret_cards"},
+				{Name: rowContractAssert, Database: "analytics", Query: "SELECT false"},
+			},
+			errsByName: map[string]error{
+				missingTableAssert: &pgconn.PgError{
+					Code:    "42P01",
+					Message: `relation "secret_cards" does not exist`,
+					Detail:  "Key (card)=(4111-2222-3333-4444)",
+				},
+				rowContractAssert: errors.New("assertion evaluated to false\n\tcontrol-chars"),
+			},
+			wantPassed: false,
+			wantResults: []v1alpha1.AssertionResult{
+				{Name: "orders_exist", Database: testAppDB, Passed: true},
+				{Name: missingTableAssert, Database: "billing", Passed: false, Message: "SQLSTATE 42P01"},
+				{Name: rowContractAssert, Database: "analytics", Passed: false, Message: "assertion evaluated to false control-chars"},
+			},
+			wantMsgContains: []string{
+				`assertion "missing_table" failed: SQLSTATE 42P01`,
+				`assertion "row_contract" failed: assertion evaluated to false control-chars`,
+			},
+			forbidSubstrings: []string{"secret_cards", "4111-2222-3333-4444"},
+		},
+		{
+			name:             "all assertions pass",
+			statementTimeout: "5s",
+			assertions: []v1alpha1.SQLAssertion{
+				{Name: assertA1, Database: testDB1, Query: selectTrueQuery},
+				{Name: "a2", Database: "db2", Query: selectTrueQuery},
+			},
+			wantPassed: true,
+			wantResults: []v1alpha1.AssertionResult{
+				{Name: assertA1, Database: testDB1, Passed: true},
+				{Name: "a2", Database: "db2", Passed: true},
+			},
+			wantMsgContains: []string{"verification passed"},
+		},
+		{
+			name:              "invalid statementTimeout returns nil assertion results",
+			statementTimeout:  "not-a-duration",
+			assertions:        []v1alpha1.SQLAssertion{{Name: assertA1, Database: testDB1, Query: selectTrueQuery}},
+			wantPassed:        false,
+			wantAssertionsNil: true,
+			wantMsgContains:   []string{"invalid statementTimeout:"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runner{
+				Config: Config{
+					Amcheck:          AmcheckConfig{Mode: v1alpha1.AmcheckModeNone},
+					StatementTimeout: tc.statementTimeout,
+					Assertions:       tc.assertions,
+				},
+				Executor: func(ctx context.Context, assertion v1alpha1.SQLAssertion, timeout time.Duration) error {
+					time.Sleep(time.Millisecond)
+					return tc.errsByName[assertion.Name]
+				},
+			}
+
+			res := r.Run(context.Background())
+			if res.Passed != tc.wantPassed || res.AssertionsPassed != tc.wantPassed {
+				t.Fatalf("passed=%v assertionsPassed=%v, want %v (res=%+v)", res.Passed, res.AssertionsPassed, tc.wantPassed, res)
+			}
+			if tc.wantAssertionsNil {
+				if res.Assertions != nil {
+					t.Fatalf("expected nil Assertions, got %+v", res.Assertions)
+				}
+			} else {
+				if len(res.Assertions) != len(tc.wantResults) {
+					t.Fatalf("len(res.Assertions)=%d, want %d: %+v", len(res.Assertions), len(tc.wantResults), res.Assertions)
+				}
+				for i, want := range tc.wantResults {
+					got := res.Assertions[i]
+					if got.Name != want.Name || got.Database != want.Database || got.Passed != want.Passed || got.Message != want.Message {
+						t.Fatalf("Assertions[%d] = %+v, want %+v", i, got, want)
+					}
+					if got.DurationMillis < 0 {
+						t.Fatalf("Assertions[%d].DurationMillis = %d, must be >= 0", i, got.DurationMillis)
+					}
+					for _, forbidden := range tc.forbidSubstrings {
+						if strings.Contains(got.Message, forbidden) {
+							t.Fatalf("Assertions[%d].Message leaked %q: %q", i, forbidden, got.Message)
+						}
+					}
+				}
+			}
+
+			for _, substr := range tc.wantMsgContains {
+				if !strings.Contains(res.Message, substr) {
+					t.Fatalf("res.Message = %q, missing %q", res.Message, substr)
+				}
+			}
+			for _, forbidden := range tc.forbidSubstrings {
+				if strings.Contains(res.Message, forbidden) {
+					t.Fatalf("res.Message leaked %q: %q", forbidden, res.Message)
+				}
+			}
+		})
+	}
+}
+
+func TestRunner_AmcheckDurationMillis(t *testing.T) {
+	tests := []struct {
+		name        string
+		mode        v1alpha1.AmcheckMode
+		execErr     error
+		wantNonNil  bool
+		wantAmcheck bool
+	}{
+		{
+			name:        "mode none leaves AmcheckDurationMillis nil",
+			mode:        v1alpha1.AmcheckModeNone,
+			wantNonNil:  false,
+			wantAmcheck: true,
+		},
+		{
+			name:        "mode btree populates AmcheckDurationMillis on success",
+			mode:        v1alpha1.AmcheckModeBtree,
+			wantNonNil:  true,
+			wantAmcheck: true,
+		},
+		{
+			name:        "mode heapallindexed populates AmcheckDurationMillis on success",
+			mode:        v1alpha1.AmcheckModeHeapAllIndexed,
+			wantNonNil:  true,
+			wantAmcheck: true,
+		},
+		{
+			name:        "mode btree populates AmcheckDurationMillis on failure",
+			mode:        v1alpha1.AmcheckModeBtree,
+			execErr:     errors.New("exit status 2"),
+			wantNonNil:  true,
+			wantAmcheck: false,
+		},
+		{
+			name:        "invalid mode leaves AmcheckDurationMillis nil",
+			mode:        v1alpha1.AmcheckMode("bogus"),
+			wantNonNil:  false,
+			wantAmcheck: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runner{
+				Config: Config{
+					Amcheck: AmcheckConfig{Mode: tc.mode},
+				},
+				Exec: func(ctx context.Context, name string, args ...string) ([]byte, int, error) {
+					time.Sleep(time.Millisecond)
+					if tc.execErr != nil {
+						return []byte("corruption"), 2, tc.execErr
+					}
+					return nil, 0, nil
+				},
+			}
+
+			res := r.Run(context.Background())
+			if res.AmcheckPassed != tc.wantAmcheck {
+				t.Fatalf("AmcheckPassed = %v, want %v", res.AmcheckPassed, tc.wantAmcheck)
+			}
+			if tc.wantNonNil {
+				if res.AmcheckDurationMillis == nil {
+					t.Fatalf("expected non-nil AmcheckDurationMillis for mode %q", tc.mode)
+				}
+				if *res.AmcheckDurationMillis < 0 {
+					t.Fatalf("AmcheckDurationMillis = %d, want >= 0", *res.AmcheckDurationMillis)
+				}
+			} else if res.AmcheckDurationMillis != nil {
+				t.Fatalf("expected nil AmcheckDurationMillis for mode %q, got %d", tc.mode, *res.AmcheckDurationMillis)
+			}
+		})
+	}
+}
+
+func TestRunner_BackupLabelReaderBestEffort(t *testing.T) {
+	nonUTCZone := time.FixedZone("UTC-7", -7*3600)
+	sampleLocal := time.Date(2026, 12, 16, 19, 0, 4, 0, nonUTCZone)
+	wantUTC := time.Date(2026, 12, 17, 2, 0, 4, 0, time.UTC)
+	zeroTime := time.Time{}
+
+	tests := []struct {
+		name       string
+		reader     BackupLabelFunc
+		wantTime   *time.Time
+		wantPassed bool
+	}{
+		{
+			name: "populates BaseBackupTime normalized to UTC when reader succeeds",
+			reader: func(ctx context.Context) (*time.Time, error) {
+				ts := sampleLocal
+				return &ts, nil
+			},
+			wantTime:   &wantUTC,
+			wantPassed: true,
+		},
+		{
+			name: "ignores BackupLabelReader error without failing verification",
+			reader: func(ctx context.Context) (*time.Time, error) {
+				return nil, &pgconn.PgError{Code: "42501", Message: "permission denied for function pg_read_file"}
+			},
+			wantTime:   nil,
+			wantPassed: true,
+		},
+		{
+			name: "nil timestamp from missing backup_label.old leaves BaseBackupTime nil",
+			reader: func(ctx context.Context) (*time.Time, error) {
+				return nil, nil
+			},
+			wantTime:   nil,
+			wantPassed: true,
+		},
+		{
+			name: "zero timestamp leaves BaseBackupTime nil",
+			reader: func(ctx context.Context) (*time.Time, error) {
+				return &zeroTime, nil
+			},
+			wantTime:   nil,
+			wantPassed: true,
+		},
+		{
+			name:       "nil BackupLabelReader callback is safe",
+			reader:     nil,
+			wantTime:   nil,
+			wantPassed: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runner{
+				Config: Config{
+					Amcheck: AmcheckConfig{Mode: v1alpha1.AmcheckModeNone},
+				},
+				BackupLabelReader: tc.reader,
+			}
+
+			res := r.Run(context.Background())
+			if res.Passed != tc.wantPassed {
+				t.Fatalf("Passed = %v, want %v (msg=%q)", res.Passed, tc.wantPassed, res.Message)
+			}
+			if tc.wantTime == nil {
+				if res.BaseBackupTime != nil {
+					t.Fatalf("BaseBackupTime = %v, want nil", res.BaseBackupTime)
+				}
+				return
+			}
+			if res.BaseBackupTime == nil {
+				t.Fatalf("expected BaseBackupTime = %v, got nil", *tc.wantTime)
+			}
+			if !res.BaseBackupTime.Equal(*tc.wantTime) {
+				t.Fatalf("BaseBackupTime = %v, want %v", *res.BaseBackupTime, *tc.wantTime)
+			}
+			if res.BaseBackupTime.Location() != time.UTC {
+				t.Fatalf("BaseBackupTime location = %v, want UTC", res.BaseBackupTime.Location())
+			}
+		})
+	}
+}
+
+func TestWriteTerminationResult_HundredAssertionsBounded(t *testing.T) {
+	baseBackup := time.Date(2026, 12, 17, 2, 0, 4, 0, time.UTC)
+	amcheckDur := int64(1842)
+
+	tests := []struct {
+		name           string
+		buildResult    func() Result
+		wantFailedName []string
+	}{
+		{
+			name: "100 mixed assertions and huge UTF-8 message preserves all failed assertions",
+			buildResult: func() Result {
+				assertions := make([]v1alpha1.AssertionResult, 0, 100)
+				failedIdx := map[int]bool{17: true, 53: true, 98: true}
+				for i := range 100 {
+					name := fmt.Sprintf("assertion_check_integrity_%03d", i)
+					ar := v1alpha1.AssertionResult{
+						Name:           name,
+						Database:       "production_quarantine_db",
+						Passed:         !failedIdx[i],
+						DurationMillis: int64(10 + i),
+					}
+					if failedIdx[i] {
+						ar.Message = "SQLSTATE 42P01"
+					}
+					assertions = append(assertions, ar)
+				}
+				return Result{
+					Passed:                false,
+					AmcheckPassed:         true,
+					AssertionsPassed:      false,
+					AmcheckDurationMillis: &amcheckDur,
+					Assertions:            assertions,
+					BaseBackupTime:        &baseBackup,
+					Message:               strings.Repeat(`assertion "assertion_check_integrity" failed: SQLSTATE 42P01 — проверка; `, 80),
+				}
+			},
+			wantFailedName: []string{
+				"assertion_check_integrity_017",
+				"assertion_check_integrity_053",
+				"assertion_check_integrity_098",
+			},
+		},
+		{
+			name: "100 all-failed assertions with verbose messages still fits <= 3500 bytes",
+			buildResult: func() Result {
+				assertions := make([]v1alpha1.AssertionResult, 0, 100)
+				for i := range 100 {
+					assertions = append(assertions, v1alpha1.AssertionResult{
+						Name:           fmt.Sprintf("failed_assertion_with_long_identifier_%03d", i),
+						Database:       "primary_application_database",
+						Passed:         false,
+						DurationMillis: int64(250 + i),
+						Message:        "expected exactly 1 row, got 0 (contract violation)",
+					})
+				}
+				return Result{
+					Passed:                false,
+					AmcheckPassed:         false,
+					AssertionsPassed:      false,
+					AmcheckDurationMillis: &amcheckDur,
+					Assertions:            assertions,
+					BaseBackupTime:        &baseBackup,
+					Message:               strings.Repeat("assertion failed: expected 1 row; ", 200),
+				}
+			},
+			wantFailedName: []string{
+				"failed_assertion_with_long_identifier_000",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "termination-log")
+			input := tc.buildResult()
+
+			if err := WriteTerminationResult(path, input); err != nil {
+				t.Fatalf("WriteTerminationResult failed: %v", err)
+			}
+
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("ReadFile: %v", err)
+			}
+			if len(raw) > MaxTerminationLogBytes {
+				t.Fatalf("termination log size = %d, want <= %d", len(raw), MaxTerminationLogBytes)
+			}
+
+			var decoded Result
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("invalid JSON in termination log: %v\nraw=%s", err, string(raw))
+			}
+
+			if decoded.Passed != input.Passed ||
+				decoded.AmcheckPassed != input.AmcheckPassed ||
+				decoded.AssertionsPassed != input.AssertionsPassed {
+				t.Fatalf("top-level flags mismatch: got %+v, want %+v", decoded, input)
+			}
+			if decoded.BaseBackupTime == nil || !decoded.BaseBackupTime.Equal(baseBackup) {
+				t.Fatalf("BaseBackupTime = %v, want %v", decoded.BaseBackupTime, baseBackup)
+			}
+			if decoded.AmcheckDurationMillis == nil || *decoded.AmcheckDurationMillis != amcheckDur {
+				t.Fatalf("AmcheckDurationMillis = %v, want %d", decoded.AmcheckDurationMillis, amcheckDur)
+			}
+			if len(decoded.Assertions) == 0 {
+				t.Fatalf("expected non-empty Assertions slice in bounded output")
+			}
+
+			gotNames := make([]string, 0, len(decoded.Assertions))
+			for _, a := range decoded.Assertions {
+				gotNames = append(gotNames, a.Name)
+			}
+			for _, wantFailed := range tc.wantFailedName {
+				if !slices.Contains(gotNames, wantFailed) {
+					t.Fatalf("expected failed assertion %q preserved in %v", wantFailed, gotNames)
+				}
+			}
+		})
 	}
 }

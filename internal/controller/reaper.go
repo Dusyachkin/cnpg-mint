@@ -6,9 +6,11 @@ import (
 
 	cnpgv1 "github.com/cloudnative-pg/api/pkg/api/v1"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -23,6 +25,7 @@ const defaultReaperInterval = time.Minute
 type Reaper struct {
 	Client    client.Client
 	APIReader client.Reader
+	Recorder  events.EventRecorder
 	Namespace string
 	Interval  time.Duration
 	Clock     func() time.Time
@@ -141,6 +144,8 @@ func (r *Reaper) enforceTimeouts(
 			continue
 		}
 		log.Info("Transitioned timed-out RecoveryRun to CleaningUp", "run", run.Name, "reason", reason)
+		recordEvent(r.Recorder, run, nil, corev1.EventTypeWarning, eventReasonRunTimedOut, eventActionTimeout,
+			"%s", run.Status.Message)
 	}
 	return nil
 }
@@ -197,6 +202,12 @@ func (r *Reaper) deleteOrphanedClusters(
 			return err
 		}
 		log.Info("Deleted orphaned Cluster", "cluster", cluster.Name, "run", runName)
+		key := types.NamespacedName{Namespace: cluster.Namespace, Name: runName}
+		if run, exists := runs[key]; exists && run.Status.RetainUntil != nil && run.DeletionTimestamp.IsZero() {
+			recordEvent(r.Recorder, run, nil, corev1.EventTypeNormal, eventReasonRetentionExpired, eventActionCleanup,
+				"Deleted retained quarantine Cluster %s after retention expired at %s",
+				cluster.Name, run.Status.RetainUntil.UTC().Format(time.RFC3339))
+		}
 	}
 	return nil
 }
@@ -239,7 +250,7 @@ func (r *Reaper) deleteOrphanedJobs(
 
 // isOrphan verifies whether a labeled child resource's RecoveryRun is missing (checked via uncached APIReader)
 // or eligible for cleanup (terminal and past any retainUntil window, or deleting), preventing TOCTOU deletion
-// of freshly created active RecoveryRuns and preserving retained failed drill resources.
+// of freshly created active RecoveryRuns and preserving retained failed or forensic drill resources.
 func (r *Reaper) isOrphan(
 	ctx context.Context,
 	runs map[types.NamespacedName]*v1alpha1.RecoveryRun,
@@ -291,7 +302,7 @@ func checkRunTimeout(run *v1alpha1.RecoveryRun, timeouts v1alpha1.TimeoutsSpec, 
 	switch run.Status.Phase {
 	case v1alpha1.RecoveryRunPhaseQueued:
 		if now.Sub(queuedTime(run)) > timeouts.GetQueueTimeout() {
-			return "Queue timeout exceeded"
+			return queueTimeoutMsg
 		}
 	case v1alpha1.RecoveryRunPhaseRestoring:
 		recoveryStart := recoveryStartTime(run)

@@ -241,7 +241,11 @@ type SQLAssertion struct {
 	// +required
 	Database string `json:"database"`
 
-	// query must return exactly 1 row with 1 boolean column equal to true.
+	// query must return exactly 1 row with 1 non-null boolean column equal to true.
+	// Each assertion runs in its own READ ONLY transaction with a 30s statement_timeout
+	// against a cold post-recovery cache. Prefer O(1) checks such as
+	// "SELECT EXISTS (SELECT 1 FROM schema.table)" over "SELECT count(*) > 0",
+	// schema-qualify table names, and wrap aggregates with COALESCE(..., false).
 	// +kubebuilder:validation:MinLength=1
 	// +required
 	Query string `json:"query"`
@@ -462,9 +466,13 @@ type DrillSummary struct {
 	// +optional
 	RTOSeconds *int64 `json:"rtoSeconds,omitempty"`
 
-	// rpoSeconds is the measured technical RPO in seconds (nil if no transactions after base backup).
+	// rpoSeconds is the measured technical RPO in seconds (nil if neither transaction nor base backup timestamp is available).
 	// +optional
 	RPOSeconds *int64 `json:"rpoSeconds,omitempty"`
+
+	// rpoSource identifies whether rpoSeconds came from a recovered Transaction or BaseBackup metadata.
+	// +optional
+	RPOSource RPOSource `json:"rpoSource,omitempty"`
 
 	// message is a sanitized summary without raw PII or Postgres DETAIL.
 	// +optional
@@ -480,6 +488,10 @@ type RecoveryPolicyStatus struct {
 	// lastScheduledTime is the last time a cron RecoveryRun was scheduled.
 	// +optional
 	LastScheduledTime *metav1.Time `json:"lastScheduledTime,omitempty"`
+
+	// nextScheduleTime is the next upcoming UTC cron execution time when active and valid.
+	// +optional
+	NextScheduleTime *metav1.Time `json:"nextScheduleTime,omitempty"`
 
 	// lastDrill holds the latest completed drill summary (source of truth for Prometheus collector).
 	// +optional

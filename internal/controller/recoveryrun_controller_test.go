@@ -24,6 +24,7 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -3051,6 +3052,484 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(run.Status.Drill).NotTo(BeNil())
 		Expect(run.Status.Drill.Passed).To(BeTrue())
 		Expect(meta.IsStatusConditionTrue(run.Status.Conditions, conditionRPOLogRead)).To(BeTrue())
+	})
+
+	It("executes a forensic RecoveryRun (recoveryTarget + skipVerify + keepClusterFor) and reaps Cluster after RetainUntil", func() {
+		ns := createTestNamespace("run-forensic")
+		policy := newTestPolicy(ns, "forensic-db", "0 3 * * *")
+		policy.Spec.Verify.Enabled = new(true)
+		policy.Spec.Verify.RTOThreshold = &metav1.Duration{Duration: time.Second}
+		policy.Spec.Verify.RPOThreshold = &metav1.Duration{Duration: time.Second}
+		policy.Spec.Verify.RequireRPO = true
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "forensic-pitr-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+				RecoveryTarget: &v1alpha1.RecoveryTargetSpec{
+					TargetTime: testCELTargetTime,
+				},
+				SkipVerify:     true,
+				KeepClusterFor: &metav1.Duration{Duration: 2 * time.Hour},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		now := time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC)
+		rec := events.NewFakeRecorder(32)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			Recorder:      rec,
+			MaxConcurrent: 1,
+			WorkerImage:   testWorkerImage,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		// Pending -> Queued
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		// Queued -> Restoring
+		now = now.Add(5 * time.Second)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseRestoring))
+
+		var cluster cnpgv1.Cluster
+		clusterKey := types.NamespacedName{Namespace: ns, Name: run.Status.ClusterName}
+		Expect(k8sClient.Get(ctx, clusterKey, &cluster)).To(Succeed())
+		Expect(cluster.Spec.EnableSuperuserAccess).NotTo(BeNil())
+		Expect(*cluster.Spec.EnableSuperuserAccess).To(BeFalse())
+		Expect(cluster.Spec.Bootstrap).NotTo(BeNil())
+		Expect(cluster.Spec.Bootstrap.Recovery).NotTo(BeNil())
+		Expect(cluster.Spec.Bootstrap.Recovery.RecoveryTarget).NotTo(BeNil())
+		Expect(cluster.Spec.Bootstrap.Recovery.RecoveryTarget.TargetTime).To(Equal(testCELTargetTime))
+
+		By("skipping verification Job and RTO/RPO thresholds when Cluster reaches PhaseHealthy")
+		cluster.Status.Phase = cnpgv1.PhaseHealthy
+		Expect(k8sClient.Status().Update(ctx, &cluster)).To(Succeed())
+
+		now = now.Add(45 * time.Second)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
+		Expect(run.Status.VerifyStartedAt).To(BeNil())
+		Expect(run.Status.Drill).NotTo(BeNil())
+		Expect(run.Status.Drill.Passed).To(BeTrue())
+		Expect(run.Status.Drill.Message).To(Equal("Recovery succeeded (verification skipped)"))
+
+		jobKey := types.NamespacedName{Namespace: ns, Name: naming.VerifyJobName(run.Status.ClusterName)}
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, jobKey, &batchv1.Job{}))).To(BeTrue())
+
+		By("retaining quarantine Cluster on Succeeded with RetainUntil = now + 2h")
+		now = now.Add(2 * time.Second)
+		expectedRetainUntil := now.Add(2 * time.Hour)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
+		Expect(run.Status.RetainUntil).NotTo(BeNil())
+		Expect(run.Status.RetainUntil.UTC()).To(Equal(expectedRetainUntil))
+		Expect(run.Status.Timings).NotTo(BeNil())
+		Expect(run.Status.Timings.VerifySeconds).To(BeNil())
+		Expect(run.Status.Timings.QueueSeconds).To(Equal(new(int64(5))))
+		Expect(run.Status.Timings.RestoreSeconds).To(Equal(new(int64(45))))
+		Expect(run.Status.Timings.CleanupSeconds).To(Equal(new(int64(2))))
+		Expect(run.Status.Timings.TotalSeconds).To(Equal(new(int64(47))))
+		Expect(controllerutil.ContainsFinalizer(run, naming.FinalizerName)).To(BeFalse())
+		Expect(k8sClient.Get(ctx, clusterKey, &cnpgv1.Cluster{})).To(Succeed())
+
+		evs := drainEvents(rec)
+		Expect(evs).To(ContainElement(ContainSubstring("Normal DrillSucceeded")))
+		Expect(evs).To(ContainElement(ContainSubstring(expectedRetainUntil.Format(time.RFC3339))))
+
+		By("reaping the retained forensic Cluster and emitting RetentionExpired after RetainUntil expires")
+		reaperRec := events.NewFakeRecorder(16)
+		reaperNow := now.Add(time.Hour)
+		reaper := &Reaper{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Recorder:  reaperRec,
+			Namespace: ns,
+			Clock:     func() time.Time { return reaperNow },
+		}
+
+		Expect(reaper.ReapOnce(ctx)).To(Succeed())
+		Expect(k8sClient.Get(ctx, clusterKey, &cnpgv1.Cluster{})).To(Succeed())
+		Expect(drainEvents(reaperRec)).To(BeEmpty())
+
+		reaperNow = expectedRetainUntil.Add(time.Minute)
+		Expect(reaper.ReapOnce(ctx)).To(Succeed())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, clusterKey, &cnpgv1.Cluster{}))).To(BeTrue())
+		reaperEvs := drainEvents(reaperRec)
+		Expect(reaperEvs).To(HaveLen(1))
+		Expect(reaperEvs[0]).To(ContainSubstring("Normal RetentionExpired"))
+	})
+
+	It("skips rpoThreshold and requireRPO on historical PITR runs (recoveryTarget set, skipVerify: false) while running verify Job", func() {
+		ns := createTestNamespace("run-historical-pitr")
+		policy := newTestPolicy(ns, "hist-pitr-db", "0 3 * * *")
+		policy.Spec.Verify.Enabled = new(true)
+		policy.Spec.Verify.RTOThreshold = &metav1.Duration{Duration: 5 * time.Minute}
+		policy.Spec.Verify.RPOThreshold = &metav1.Duration{Duration: 5 * time.Minute}
+		policy.Spec.Verify.RequireRPO = true
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "hist-pitr-verify-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+				RecoveryTarget: &v1alpha1.RecoveryTargetSpec{
+					TargetTime: testCELTargetTime,
+				},
+				SkipVerify: false,
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			WorkerImage:   testWorkerImage,
+			Clock:         func() time.Time { return now },
+			PodLogStreamer: func(_ context.Context, _, _, _ string) (io.ReadCloser, error) {
+				// Recovered transaction timestamp is 48h old (far exceeding 5m rpoThreshold).
+				return io.NopCloser(strings.NewReader(
+					`{"record":{"message":"last completed transaction was at log time 2026-12-14 00:00:00.000000+00"}}` + "\n",
+				)), nil
+			},
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		// Pending -> Queued -> Restoring
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		now = now.Add(2 * time.Second)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		var cluster cnpgv1.Cluster
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Status.ClusterName}, &cluster)).To(Succeed())
+		Expect(cluster.Spec.EnableSuperuserAccess).To(Equal(new(true)))
+		cluster.Status.Phase = cnpgv1.PhaseHealthy
+		Expect(k8sClient.Status().Update(ctx, &cluster)).To(Succeed())
+
+		// Restoring -> Verifying
+		now = now.Add(30 * time.Second)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseVerifying))
+		Expect(run.Status.Drill).NotTo(BeNil())
+		Expect(run.Status.Drill.RPOSource).To(Equal(v1alpha1.RPOSourceTransaction))
+		Expect(run.Status.Drill.RPOSeconds).NotTo(BeNil())
+		Expect(*run.Status.Drill.RPOSeconds).To(BeNumerically(">", int64(3600)))
+
+		jobName := naming.VerifyJobName(run.Status.ClusterName)
+		var job batchv1.Job
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: jobName}, &job)).To(Succeed())
+		markVerifyJobSucceeded(ns, jobName, run.Name, &job)
+
+		// Verifying -> CleaningUp -> Succeeded
+		now = now.Add(10 * time.Second)
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
+		Expect(run.Status.Drill.Passed).To(BeTrue())
+	})
+
+	It("falls back to BaseBackup RPO on quiet DBs and populates phase timings, verify timestamps, amcheck duration, and assertions", func() {
+		ns := createTestNamespace("run-rpo-basebackup")
+		policy := newTestPolicy(ns, "quiet-rpo-db", "0 3 * * *")
+		policy.Spec.Verify.Enabled = new(true)
+		policy.Spec.Verify.RequireRPO = true
+		policy.Spec.Verify.RPOThreshold = &metav1.Duration{Duration: 6 * time.Hour}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "quiet-rpo-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		tQueued := time.Date(2026, 6, 20, 4, 0, 0, 0, time.UTC)
+		now := tQueued
+		rec := events.NewFakeRecorder(32)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			Recorder:      rec,
+			MaxConcurrent: 1,
+			WorkerImage:   testWorkerImage,
+			Clock:         func() time.Time { return now },
+			PodLogStreamer: func(_ context.Context, _, _, _ string) (io.ReadCloser, error) {
+				// Quiet DB: recovery log contains no transaction timestamp.
+				return io.NopCloser(strings.NewReader(
+					`{"record":{"message":"database system is ready to accept connections"}}` + "\n",
+				)), nil
+			},
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+
+		// Pending -> Queued at t=0
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		// Queued -> Restoring at t=+12s (QueueSeconds = 12)
+		tRestoreStart := tQueued.Add(12 * time.Second)
+		now = tRestoreStart
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		var cluster cnpgv1.Cluster
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: run.Status.ClusterName}, &cluster)).To(Succeed())
+		cluster.Status.Phase = cnpgv1.PhaseHealthy
+		Expect(k8sClient.Status().Update(ctx, &cluster)).To(Succeed())
+
+		// Restoring -> Verifying at tRestoreStart+48s (RestoreSeconds = 48)
+		tVerifyStart := tRestoreStart.Add(48 * time.Second)
+		now = tVerifyStart
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseVerifying))
+		Expect(run.Status.VerifyStartedAt).NotTo(BeNil())
+		Expect(run.Status.VerifyStartedAt.UTC()).To(Equal(tVerifyStart))
+		Expect(run.Status.Drill.RPOSeconds).To(BeNil())
+		Expect(run.Status.Drill.RPOSource).To(BeEmpty())
+
+		// Worker completes with BaseBackupTime = tRestoreStart - 2h (7200s), AmcheckDurationMillis, and Assertions.
+		baseBackupTS := tRestoreStart.Add(-2 * time.Hour)
+		amcheckMillis := int64(340)
+		assertions := []v1alpha1.AssertionResult{
+			{
+				Name:           "orders_exists",
+				Database:       "orders",
+				Passed:         true,
+				DurationMillis: 18,
+			},
+			{
+				Name:           "ledger_balanced",
+				Database:       "ledger",
+				Passed:         true,
+				DurationMillis: 25,
+			},
+		}
+		workerPayload, err := json.Marshal(worker.Result{
+			Passed:                true,
+			AmcheckPassed:         true,
+			AssertionsPassed:      true,
+			AmcheckDurationMillis: &amcheckMillis,
+			Assertions:            assertions,
+			BaseBackupTime:        &baseBackupTS,
+			Message:               "verification passed",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		jobName := naming.VerifyJobName(run.Status.ClusterName)
+		var job batchv1.Job
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: jobName}, &job)).To(Succeed())
+
+		verifyPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      jobName + "-pod",
+				Namespace: ns,
+				Labels: map[string]string{
+					jobNameLabel:     jobName,
+					naming.LabelRun:  run.Name,
+					naming.LabelRole: verifyContainerName,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{
+					{Name: verifyContainerName, Image: testWorkerImage},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, verifyPod)).To(Succeed())
+		verifyPod.Status.Phase = corev1.PodSucceeded
+		verifyPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: verifyContainerName,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 0,
+						Message:  string(workerPayload),
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, verifyPod)).To(Succeed())
+		job.Status.Succeeded = 1
+		Expect(k8sClient.Status().Update(ctx, &job)).To(Succeed())
+
+		// Verifying -> CleaningUp at tVerifyStart+20s (VerifySeconds = 20)
+		tVerifyEnd := tVerifyStart.Add(20 * time.Second)
+		now = tVerifyEnd
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		// CleaningUp Pass 1 issues deletes at tVerifyEnd
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		// CleaningUp Pass 2 completes at tVerifyEnd+6s (CleanupSeconds = 6, TotalSeconds = 48+20+6 = 74)
+		tComplete := tVerifyEnd.Add(6 * time.Second)
+		now = tComplete
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
+		Expect(run.Status.RecoveryPointTime).NotTo(BeNil())
+		Expect(run.Status.RecoveryPointTime.UTC()).To(Equal(baseBackupTS))
+		Expect(run.Status.VerifyStartedAt).NotTo(BeNil())
+		Expect(run.Status.VerifyStartedAt.UTC()).To(Equal(tVerifyStart))
+		Expect(run.Status.VerifyCompletedAt).NotTo(BeNil())
+		Expect(run.Status.VerifyCompletedAt.UTC()).To(Equal(tVerifyEnd))
+
+		Expect(run.Status.Drill).NotTo(BeNil())
+		Expect(run.Status.Drill.Passed).To(BeTrue())
+		Expect(run.Status.Drill.RPOSource).To(Equal(v1alpha1.RPOSourceBaseBackup))
+		Expect(run.Status.Drill.RPOSeconds).To(Equal(new(int64(7200))))
+		Expect(run.Status.Drill.AmcheckDurationMillis).To(Equal(new(int64(340))))
+		Expect(run.Status.Drill.Assertions).To(Equal(assertions))
+
+		Expect(run.Status.Timings).NotTo(BeNil())
+		Expect(run.Status.Timings.QueueSeconds).To(Equal(new(int64(12))))
+		Expect(run.Status.Timings.RestoreSeconds).To(Equal(new(int64(48))))
+		Expect(run.Status.Timings.VerifySeconds).To(Equal(new(int64(20))))
+		Expect(run.Status.Timings.CleanupSeconds).To(Equal(new(int64(6))))
+		Expect(run.Status.Timings.TotalSeconds).To(Equal(new(int64(74))))
+
+		By("emitting full happy-path lifecycle Events in order")
+		evs := drainEvents(rec)
+		Expect(evs).To(HaveLen(5))
+		Expect(evs[0]).To(ContainSubstring("Normal Queued Queued waiting for execution slot"))
+		Expect(evs[1]).To(ContainSubstring("Normal RecoveryStarted Created quarantine Cluster"))
+		Expect(evs[2]).To(ContainSubstring("Normal RecoveryCompleted Quarantine Cluster"))
+		Expect(evs[3]).To(ContainSubstring("Normal VerificationStarted Started verification Job"))
+		Expect(evs[4]).To(ContainSubstring("Normal DrillSucceeded verification passed"))
+	})
+
+	It("emits RunTimedOut and DrillFailed Events without duplicating on 409 status conflict", func() {
+		ns := createTestNamespace("run-failure-events")
+		rec := events.NewFakeRecorder(32)
+		now := time.Date(2026, 6, 21, 5, 0, 0, 0, time.UTC)
+
+		By("emitting DrillFailed on Pending -> Failed when referenced RecoveryPolicy does not exist")
+		missingPolicyRun := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "missing-pol-ev-run",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: "does-not-exist"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, missingPolicyRun)).To(Succeed())
+
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			Recorder:      rec,
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: ns, Name: missingPolicyRun.Name},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		evs := drainEvents(rec)
+		Expect(evs).To(HaveLen(1))
+		Expect(evs[0]).To(ContainSubstring("Warning DrillFailed RecoveryPolicy \"does-not-exist\" not found"))
+
+		By("emitting RunTimedOut once (never on 409 Conflict) and DrillFailed on CleaningUp -> Failed")
+		policy := newTestPolicy(ns, "ev-timeout-db", "0 3 * * *")
+		policy.Spec.Timeouts = v1alpha1.TimeoutsSpec{
+			Recovery: &metav1.Duration{Duration: 5 * time.Minute},
+			Total:    &metav1.Duration{Duration: 30 * time.Minute},
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		timedRun := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "ev-timed-out-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, timedRun)).To(Succeed())
+		timedRun.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		timedRun.Status.ClusterName = naming.ClusterName(policy.Name, timedRun.Name)
+		timedRun.Status.RecoveryStartedAt = &metav1.Time{Time: now}
+		timedRun.Status.PhaseStartedAt = &metav1.Time{Time: now}
+		Expect(k8sClient.Status().Update(ctx, timedRun)).To(Succeed())
+
+		now = now.Add(10 * time.Minute)
+		timedReq := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: timedRun.Name}}
+
+		// Inject 409 Conflict: no event must be emitted on the failed status update.
+		reconciler.Client = &conflictInjectingClient{
+			Client:                k8sClient,
+			statusUpdateConflicts: 1,
+		}
+		_, err = reconciler.Reconcile(ctx, timedReq)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(drainEvents(rec)).To(BeEmpty())
+
+		// Retry without conflict transitions to CleaningUp and emits RunTimedOut once.
+		reconciler.Client = k8sClient
+		_, err = reconciler.Reconcile(ctx, timedReq)
+		Expect(err).NotTo(HaveOccurred())
+		evs = drainEvents(rec)
+		Expect(evs).To(HaveLen(1))
+		Expect(evs[0]).To(ContainSubstring("Warning RunTimedOut " + recoveryTimeoutMsg))
+
+		// Reconcile CleaningUp -> Failed emits DrillFailed.
+		now = now.Add(2 * time.Second)
+		_, err = reconciler.Reconcile(ctx, timedReq)
+		Expect(err).NotTo(HaveOccurred())
+		evs = drainEvents(rec)
+		Expect(evs).To(HaveLen(1))
+		Expect(evs[0]).To(ContainSubstring("Warning DrillFailed " + recoveryTimeoutMsg))
 	})
 })
 

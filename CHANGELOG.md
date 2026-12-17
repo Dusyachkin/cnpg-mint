@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
+> [!IMPORTANT]
+> **Upgrade Notes (`v0.1.5` -> `v0.2.0`)**
+> - Apply the updated CRDs with Server-Side Apply before upgrading the Helm release:
+>   ```bash
+>   helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.0 \
+>     | kubectl apply --server-side --force-conflicts -f -
+>   ```
+> - All existing `v0.1.x` `RecoveryPolicy` and `RecoveryRun` resources remain backward-compatible.
+> - `CnpgMintDrillStale` now evaluates dynamic `cnpg_mint_policy_next_due_timestamp_seconds` + `metrics.prometheusRule.staleGraceSeconds` (`43200s` / `12h` default), preserving `staleThresholdSeconds` as a fallback.
+
+### Security
+
+- Disabled `enableSuperuserAccess` on ephemeral quarantine CloudNativePG `Cluster` resources when `RecoveryRun.spec.skipVerify` is `true` so verification-skipped forensic runs never mint unnecessary superuser password `Secret`s in etcd.
+
+### Added
+
+- On-demand forensics and Point-In-Time Recovery (PITR) overrides on `RecoveryRun.spec` (`recoveryTarget`, `skipVerify`, `keepClusterFor`) with immutable CEL `XValidation` rules and automatic isolation from `RecoveryPolicy.status.lastDrill` and `cnpg_mint_drill_*` SLA gauges.
+- Base-backup RPO fallback (`SELECT pg_read_file('backup_label.old', 0, 8192, true)` in `cnpg-mint-worker` and `rpo.ParseBackupLabelTimestamp`) for idle databases with zero post-backup transactions, plus `rpoSource` (`Transaction` | `BaseBackup`) on `RecoveryRun.status.drill` and `RecoveryPolicy.status.lastDrill`.
+- Dynamic cron schedule observability: `RecoveryPolicy.status.nextScheduleTime` and Prometheus gauges `cnpg_mint_policy_expected_interval_seconds`, `cnpg_mint_policy_next_schedule_timestamp_seconds`, and `cnpg_mint_policy_next_due_timestamp_seconds` (anchored against calendar month-length drift across `28–31d` monthly schedules).
+- Native `events.k8s.io/v1` Kubernetes `Events` across `RecoveryPolicy`, `RecoveryRun`, and `Reaper` lifecycle transitions (`RunScheduled`, `ScheduleSkipped`, `InvalidSchedule`, `PolicySuspended`, `PolicyResumed`, `Queued`, `RecoveryStarted`, `RecoveryCompleted`, `VerificationStarted`, `RunTimedOut`, `DrillSucceeded`, `DrillFailed`, `RetentionExpired`) with namespace-scoped `events` RBAC permissions.
+- Structured phase execution durations (`RecoveryRun.status.timings`, `verifyStartedAt`, `verifyCompletedAt`) and sanitized per-assertion execution outcomes/timings (`status.drill.assertions[]`, `amcheckDurationMillis`) with failed-first `/dev/termination-log` size bounding (`<= 3500` bytes).
+- `metrics.prometheusRule.staleGraceSeconds` Helm chart value (`43200` / `12h` default) and cold-cache SQL assertion guidance (`30s` `statement_timeout`, `O(1)` `EXISTS` queries).
+
+### Changed
+
+- Updated `CnpgMintDrillStale` alert in Helm and example `PrometheusRule` manifests to compare elapsed time past `cnpg_mint_policy_next_due_timestamp_seconds` against `staleGraceSeconds` (with legacy `staleThresholdSeconds` fallback).
+- Skipped live `rpoThreshold` and `requireRPO` checks when an explicit `RecoveryRun.spec.recoveryTarget` override is set so historical PITR runs with verification enabled still enforce `pg_amcheck`, SQL assertions, and `rtoThreshold`.
+- Protected retained `Succeeded` and `Failed` `RecoveryRun` objects (`now < status.retainUntil`) from premature `pruneHistory` deletion and separated override vs scheduled history pruning buckets.
+
 ## [0.1.5] - 2026-12-14
 
 > [!IMPORTANT]
@@ -111,7 +142,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial release of `cnpg-mint` and `cnpg-mint-worker`: `RecoveryPolicy` and `RecoveryRun` CRDs (`v1alpha1`), CloudNativePG `barmanObjectStore` and CNPG-I plugin recovery in quarantine, `pg_amcheck` + fail-closed read-only SQL assertions, RTO/RPO measurement, Prometheus collector, Reaper, quarantine `NetworkPolicy` bundle, and OCI Helm chart with SLSA provenance attestations.
 
-[Unreleased]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.2...v0.1.3

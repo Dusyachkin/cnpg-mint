@@ -60,6 +60,14 @@ spec:
           spec:
             description: spec defines the desired state of RecoveryRun
             properties:
+              keepClusterFor:
+                description: |-
+                  keepClusterFor retains the ephemeral quarantine Cluster for forensic inspection after completion.
+                  Delete the RecoveryRun early to trigger immediate garbage collection.
+                type: string
+                x-kubernetes-validations:
+                - message: keepClusterFor must be a non-negative duration
+                  rule: duration(self) >= duration('0s')
               policyRef:
                 description: policyRef references the RecoveryPolicy in the same namespace.
                 properties:
@@ -74,6 +82,53 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-map-type: atomic
+              recoveryTarget:
+                description: recoveryTarget optionally overrides policy.spec.source.recoveryTarget
+                  for on-demand PITR or forensics.
+                properties:
+                  backupID:
+                    description: backupID specifies an explicit backup ID to recover
+                      from.
+                    type: string
+                  exclusive:
+                    description: exclusive stops recovery just before the specified
+                      target when true.
+                    type: boolean
+                  targetLSN:
+                    description: targetLSN specifies the target WAL LSN.
+                    type: string
+                  targetName:
+                    description: targetName specifies a named restore point.
+                    type: string
+                  targetTLI:
+                    description: targetTLI specifies the target timeline ID.
+                    type: string
+                  targetTime:
+                    description: targetTime specifies the target recovery timestamp
+                      (RFC3339 or PostgreSQL timestamp).
+                    type: string
+                  targetXID:
+                    description: targetXID specifies a transaction ID to recover up
+                      to.
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: at most one of targetTime, targetLSN, targetName, or targetXID
+                    may be specified
+                  rule: '(has(self.targetTime) && size(self.targetTime) > 0 ? 1 :
+                    0) + (has(self.targetLSN) && size(self.targetLSN) > 0 ? 1 : 0)
+                    + (has(self.targetName) && size(self.targetName) > 0 ? 1 : 0)
+                    + (has(self.targetXID) && size(self.targetXID) > 0 ? 1 : 0) <=
+                    1'
+                - message: exclusive requires targetTime, targetLSN, or targetXID
+                  rule: '!has(self.exclusive) || !self.exclusive || (has(self.targetTime)
+                    && size(self.targetTime) > 0) || (has(self.targetLSN) && size(self.targetLSN)
+                    > 0) || (has(self.targetXID) && size(self.targetXID) > 0)'
+              skipVerify:
+                default: false
+                description: skipVerify bypasses the verification Job and RTO/RPO
+                  threshold checks for this run.
+                type: boolean
             required:
             - policyRef
             type: object
@@ -82,6 +137,17 @@ spec:
               rule: has(self.policyRef.name) && size(self.policyRef.name) > 0
             - message: policyRef is immutable
               rule: self.policyRef == oldSelf.policyRef
+            - message: recoveryTarget is immutable
+              rule: (!has(self.recoveryTarget) && !has(oldSelf.recoveryTarget)) ||
+                (has(self.recoveryTarget) && has(oldSelf.recoveryTarget) && self.recoveryTarget
+                == oldSelf.recoveryTarget)
+            - message: skipVerify is immutable
+              rule: '(has(self.skipVerify) ? self.skipVerify : false) == (has(oldSelf.skipVerify)
+                ? oldSelf.skipVerify : false)'
+            - message: keepClusterFor is immutable
+              rule: (!has(self.keepClusterFor) && !has(oldSelf.keepClusterFor)) ||
+                (has(self.keepClusterFor) && has(oldSelf.keepClusterFor) && self.keepClusterFor
+                == oldSelf.keepClusterFor)
           status:
             description: status defines the observed state of RecoveryRun
             properties:
@@ -162,10 +228,49 @@ spec:
               drill:
                 description: drill holds the structured DR verification result.
                 properties:
+                  amcheckDurationMillis:
+                    description: amcheckDurationMillis is the execution wall time
+                      of pg_amcheck in milliseconds (nil when skipped or mode is none).
+                    format: int64
+                    type: integer
                   amcheckPassed:
                     description: amcheckPassed indicates whether pg_amcheck passed
                       (true if amcheck mode is none).
                     type: boolean
+                  assertions:
+                    description: assertions records sanitized per-assertion execution
+                      outcomes and timings.
+                    items:
+                      description: AssertionResult records the sanitized outcome of
+                        a single read-only SQL assertion.
+                      properties:
+                        database:
+                          description: database is the target database name.
+                          type: string
+                        durationMillis:
+                          description: durationMillis is the execution wall time of
+                            this assertion in milliseconds.
+                          format: int64
+                          type: integer
+                        message:
+                          description: |-
+                            message contains a sanitized error reason (SQLSTATE or contract error) when passed is false.
+                            Never contains column values or Postgres DETAIL.
+                          type: string
+                        name:
+                          description: name is the assertion identifier from spec.verify.assertions[].name.
+                          type: string
+                        passed:
+                          description: passed indicates whether the assertion returned
+                            1 row x 1 boolean == true.
+                          type: boolean
+                      required:
+                      - database
+                      - durationMillis
+                      - name
+                      - passed
+                      type: object
+                    type: array
                   assertionsPassed:
                     description: assertionsPassed indicates whether all read-only
                       SQL assertions passed.
@@ -180,9 +285,16 @@ spec:
                     type: boolean
                   rpoSeconds:
                     description: rpoSeconds is the technical RPO in seconds (nil if
-                      no transactions occurred after base backup).
+                      neither transaction nor base backup timestamp is available).
                     format: int64
                     type: integer
+                  rpoSource:
+                    description: rpoSource identifies whether rpoSeconds came from
+                      a recovered Transaction or BaseBackup metadata.
+                    enum:
+                    - Transaction
+                    - BaseBackup
+                    type: string
                   rtoSeconds:
                     description: rtoSeconds is the recovery time from Cluster creation
                       to healthy state in seconds.
@@ -226,8 +338,8 @@ spec:
                 format: date-time
                 type: string
               recoveryPointTime:
-                description: recoveryPointTime is the last recovered transaction timestamp
-                  captured from CNPG recovery logs.
+                description: recoveryPointTime is the recovered transaction or base
+                  backup timestamp.
                 format: date-time
                 type: string
               recoveryStartedAt:
@@ -236,8 +348,8 @@ spec:
                 format: date-time
                 type: string
               retainUntil:
-                description: retainUntil records when retained failed drill resources
-                  become eligible for cleanup.
+                description: retainUntil records when retained failed or forensic
+                  drill resources become eligible for cleanup.
                 format: date-time
                 type: string
               terminalPhase:
@@ -253,6 +365,45 @@ spec:
                 - Succeeded
                 - DrillOnlySucceeded
                 - Failed
+                type: string
+              timings:
+                description: timings holds structured per-phase and total execution
+                  durations in seconds.
+                properties:
+                  cleanupSeconds:
+                    description: cleanupSeconds is the time spent in CleaningUp before
+                      reaching a terminal phase.
+                    format: int64
+                    type: integer
+                  queueSeconds:
+                    description: queueSeconds is the time spent waiting in Queued
+                      before acquiring an execution slot.
+                    format: int64
+                    type: integer
+                  restoreSeconds:
+                    description: restoreSeconds is the time spent restoring the quarantine
+                      Cluster until healthy.
+                    format: int64
+                    type: integer
+                  totalSeconds:
+                    description: totalSeconds is the active execution duration from
+                      recoveryStartedAt to completedAt (excludes queue wait).
+                    format: int64
+                    type: integer
+                  verifySeconds:
+                    description: verifySeconds is the time spent executing the verification
+                      Job (nil when verification is disabled or skipped).
+                    format: int64
+                    type: integer
+                type: object
+              verifyCompletedAt:
+                description: verifyCompletedAt is when the verification Job completed.
+                format: date-time
+                type: string
+              verifyStartedAt:
+                description: verifyStartedAt is when the verification Job was created
+                  and Verifying began.
+                format: date-time
                 type: string
             type: object
         required:

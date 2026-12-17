@@ -60,6 +60,9 @@ metrics:
     enabled: false
     namespace: ""
     additionalLabels: {}
+    # Grace period in seconds after a policy's next due cron slot before firing CnpgMintDrillStale (default 12h).
+    staleGraceSeconds: 43200
+    # Fallback threshold in seconds used only when dynamic schedule metrics are unavailable (retained for backward compatibility).
     staleThresholdSeconds: 129600
     additionalRules: []
 

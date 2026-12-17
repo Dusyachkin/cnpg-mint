@@ -17,22 +17,53 @@ import (
 	"github.com/Dusyachkin/cnpg-mint/internal/naming"
 )
 
-func (r *RecoveryRunReconciler) failedRetentionDuration(
+func (r *RecoveryRunReconciler) effectiveRetentionDuration(
 	ctx context.Context,
 	run *v1alpha1.RecoveryRun,
 	terminalPhase v1alpha1.RecoveryRunPhase,
 ) (time.Duration, error) {
-	if terminalPhase != v1alpha1.RecoveryRunPhaseFailed || !run.DeletionTimestamp.IsZero() || run.Status.ClusterName == "" {
+	if !run.DeletionTimestamp.IsZero() || run.Status.ClusterName == "" {
 		return 0, nil
 	}
-	var policy v1alpha1.RecoveryPolicy
-	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
-		if apierrors.IsNotFound(err) {
-			return 0, nil
+	retainFor := run.Spec.GetKeepClusterFor()
+	if terminalPhase == v1alpha1.RecoveryRunPhaseFailed {
+		var policy v1alpha1.RecoveryPolicy
+		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return 0, err
+			}
+		} else {
+			retainFor = max(retainFor, policy.Spec.Recovery.GetRetainFailedFor())
 		}
-		return 0, err
 	}
-	return policy.Spec.Recovery.GetRetainFailedFor(), nil
+	return retainFor, nil
+}
+
+func computePhaseTimings(run *v1alpha1.RecoveryRun, cleanupStart, now time.Time) *v1alpha1.PhaseTimings {
+	cleanupSec := max(int64(0), int64(now.Sub(cleanupStart).Seconds()))
+	timings := &v1alpha1.PhaseTimings{
+		CleanupSeconds: new(cleanupSec),
+	}
+
+	hasRecoveryStart := run.Status.RecoveryStartedAt != nil && !run.Status.RecoveryStartedAt.IsZero()
+	if run.Status.QueuedAt != nil && !run.Status.QueuedAt.IsZero() && hasRecoveryStart {
+		queueSec := max(int64(0), int64(run.Status.RecoveryStartedAt.UTC().Sub(run.Status.QueuedAt.UTC()).Seconds()))
+		timings.QueueSeconds = new(queueSec)
+	}
+	if hasRecoveryStart && run.Status.RecoveryCompletedAt != nil && !run.Status.RecoveryCompletedAt.IsZero() {
+		restoreSec := max(int64(0), int64(run.Status.RecoveryCompletedAt.UTC().Sub(run.Status.RecoveryStartedAt.UTC()).Seconds()))
+		timings.RestoreSeconds = new(restoreSec)
+	}
+	if run.Status.VerifyStartedAt != nil && !run.Status.VerifyStartedAt.IsZero() &&
+		run.Status.VerifyCompletedAt != nil && !run.Status.VerifyCompletedAt.IsZero() {
+		verifySec := max(int64(0), int64(run.Status.VerifyCompletedAt.UTC().Sub(run.Status.VerifyStartedAt.UTC()).Seconds()))
+		timings.VerifySeconds = new(verifySec)
+	}
+	if hasRecoveryStart {
+		totalSec := max(int64(0), int64(now.Sub(run.Status.RecoveryStartedAt.UTC()).Seconds()))
+		timings.TotalSeconds = new(totalSec)
+	}
+	return timings
 }
 
 func (r *RecoveryRunReconciler) removeFinalizer(ctx context.Context, run *v1alpha1.RecoveryRun) (bool, error) {

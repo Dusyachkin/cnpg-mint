@@ -12,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
@@ -392,5 +393,82 @@ var _ = Describe("Reaper", func() {
 
 		Expect(reaper.ReapOnce(logCtx)).To(Succeed())
 		Expect(logs).To(BeEmpty())
+	})
+
+	It("emits RunTimedOut and RetentionExpired Events when enforcing timeouts and cleaning up expired retained Clusters", func() {
+		ns := createTestNamespace("reaper-events")
+		policy := newTestPolicy(ns, "reaper-ev-db", "0 3 * * *")
+		policy.Spec.Timeouts = v1alpha1.TimeoutsSpec{
+			Recovery: &metav1.Duration{Duration: 5 * time.Minute},
+			Total:    &metav1.Duration{Duration: 30 * time.Minute},
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		t0 := time.Date(2026, 6, 2, 10, 0, 0, 0, time.UTC)
+
+		// 1. Timed-out active Restoring run.
+		timedRun := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "reaper-ev-timeout",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, timedRun)).To(Succeed())
+		timedRun.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
+		timedRun.Status.ClusterName = naming.ClusterName(policy.Name, timedRun.Name)
+		timedRun.Status.RecoveryStartedAt = &metav1.Time{Time: t0}
+		timedRun.Status.PhaseStartedAt = &metav1.Time{Time: t0}
+		Expect(k8sClient.Status().Update(ctx, timedRun)).To(Succeed())
+
+		// 2. Succeeded forensic run with RetainUntil at t0+2h.
+		retainUntil := t0.Add(2 * time.Hour)
+		forensicRun := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "reaper-ev-forensic",
+				Namespace: ns,
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef:      corev1.LocalObjectReference{Name: policy.Name},
+				KeepClusterFor: &metav1.Duration{Duration: 2 * time.Hour},
+			},
+		}
+		Expect(k8sClient.Create(ctx, forensicRun)).To(Succeed())
+		forensicClusterName := naming.ClusterName(policy.Name, forensicRun.Name)
+		forensicRun.Status.Phase = v1alpha1.RecoveryRunPhaseSucceeded
+		forensicRun.Status.ClusterName = forensicClusterName
+		forensicRun.Status.RetainUntil = &metav1.Time{Time: retainUntil}
+		Expect(k8sClient.Status().Update(ctx, forensicRun)).To(Succeed())
+
+		forensicCluster := newMinimalCluster(ns, forensicClusterName, forensicRun.Name)
+		Expect(k8sClient.Create(ctx, forensicCluster)).To(Succeed())
+
+		rec := events.NewFakeRecorder(16)
+		now := t0.Add(10 * time.Minute)
+		reaper := &Reaper{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Recorder:  rec,
+			Namespace: ns,
+			Clock:     func() time.Time { return now },
+		}
+
+		By("emitting Warning RunTimedOut while preserving unexpired retained forensic Cluster")
+		Expect(reaper.ReapOnce(ctx)).To(Succeed())
+		evs := drainEvents(rec)
+		Expect(evs).To(HaveLen(1))
+		Expect(evs[0]).To(ContainSubstring("Warning RunTimedOut " + recoveryTimeoutMsg))
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: forensicClusterName}, &cnpgv1.Cluster{})).To(Succeed())
+
+		By("deleting expired retained forensic Cluster and emitting Normal RetentionExpired after RetainUntil")
+		now = retainUntil.Add(time.Minute)
+		Expect(reaper.ReapOnce(ctx)).To(Succeed())
+		evs = drainEvents(rec)
+		Expect(evs).To(HaveLen(1))
+		Expect(evs[0]).To(ContainSubstring("Normal RetentionExpired"))
+		Expect(evs[0]).To(ContainSubstring(forensicClusterName))
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: forensicClusterName}, &cnpgv1.Cluster{}))).To(BeTrue())
 	})
 })

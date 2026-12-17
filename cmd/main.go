@@ -221,9 +221,12 @@ func main() {
 		metrics.RunsTotal,
 	)
 
+	eventRecorder := mgr.GetEventRecorder("cnpg-mint")
+
 	if err := (&controller.RecoveryPolicyReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:   mgr.GetClient(),
+		Scheme:   mgr.GetScheme(),
+		Recorder: eventRecorder,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "recoverypolicy")
 		os.Exit(1)
@@ -233,6 +236,7 @@ func main() {
 		APIReader:     mgr.GetAPIReader(),
 		KubeClient:    kubeClient,
 		Scheme:        mgr.GetScheme(),
+		Recorder:      eventRecorder,
 		MaxConcurrent: maxConcurrent,
 		WorkerImage:   workerImage,
 	}).SetupWithManager(mgr); err != nil {
@@ -243,6 +247,7 @@ func main() {
 	if err := mgr.Add(&controller.Reaper{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
+		Recorder:  eventRecorder,
 		Namespace: watchNamespace,
 		Interval:  reaperInterval,
 	}); err != nil {
