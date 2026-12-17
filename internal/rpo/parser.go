@@ -27,13 +27,19 @@ var (
 	recoveryStoppingRe = regexp.MustCompile(`recovery stopping\b.*\btime\s+([^\r\n]+)`)
 
 	pgTimestampLayouts = []string{
-		"2006-01-02 15:04:05.999999-07",
-		"2006-01-02 15:04:05-07",
-		"2006-01-02 15:04:05.999999-07:00",
+		"2006-01-02 15:04:05.999999999-07:00",
 		"2006-01-02 15:04:05-07:00",
-		"2006-01-02 15:04:05.999999-0700",
+		"2006-01-02 15:04:05.999999999 -07:00",
+		"2006-01-02 15:04:05 -07:00",
+		"2006-01-02 15:04:05.999999999-0700",
 		"2006-01-02 15:04:05-0700",
-		"2006-01-02 15:04:05.999999 MST",
+		"2006-01-02 15:04:05.999999999 -0700",
+		"2006-01-02 15:04:05 -0700",
+		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02 15:04:05-07",
+		"2006-01-02 15:04:05.999999999 -07",
+		"2006-01-02 15:04:05 -07",
+		"2006-01-02 15:04:05.999999999 MST",
 		"2006-01-02 15:04:05 MST",
 		time.RFC3339Nano,
 		time.RFC3339,
@@ -179,6 +185,53 @@ func parsePGTimestamp(raw string) (time.Time, bool) {
 		if ts, err := time.Parse(layout, s); err == nil {
 			return ts.UTC(), true
 		}
+	}
+	return time.Time{}, false
+}
+
+// ParseBackupLabelTimestamp parses PostgreSQL backup_label / backup_label.old
+// control metadata lines to extract the base backup timestamp normalized to UTC.
+//
+// It prefers "STOP TIME: <timestamp>" when present and valid, falling back to
+// "START TIME: <timestamp>". Empty input or missing/unparseable timestamps
+// return (time.Time{}, false).
+func ParseBackupLabelTimestamp(content string) (time.Time, bool) {
+	if content == "" {
+		return time.Time{}, false
+	}
+
+	var (
+		stopTS     time.Time
+		stopFound  bool
+		startTS    time.Time
+		startFound bool
+	)
+
+	for rawLine := range strings.SplitSeq(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if rawTS, ok := strings.CutPrefix(line, "STOP TIME:"); ok {
+			if ts, ok := parsePGTimestamp(rawTS); ok && !ts.IsZero() {
+				stopTS = ts
+				stopFound = true
+			}
+			continue
+		}
+		if rawTS, ok := strings.CutPrefix(line, "START TIME:"); ok {
+			if ts, ok := parsePGTimestamp(rawTS); ok && !ts.IsZero() {
+				startTS = ts
+				startFound = true
+			}
+		}
+	}
+
+	if stopFound {
+		return stopTS, true
+	}
+	if startFound {
+		return startTS, true
 	}
 	return time.Time{}, false
 }
