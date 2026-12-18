@@ -30,10 +30,11 @@ const (
 
 // Default timeout durations.
 const (
-	DefaultQueueTimeout    = 12 * time.Hour
-	DefaultRecoveryTimeout = 30 * time.Minute
-	DefaultVerifyTimeout   = 20 * time.Minute
-	DefaultTotalTimeout    = 90 * time.Minute
+	DefaultQueueTimeout     = 12 * time.Hour
+	DefaultRecoveryTimeout  = 30 * time.Minute
+	DefaultVerifyTimeout    = 20 * time.Minute
+	DefaultTotalTimeout     = 90 * time.Minute
+	DefaultStatementTimeout = 30 * time.Second
 )
 
 // HistoryLimitSpec configures how many completed RecoveryRuns to retain per RecoveryPolicy.
@@ -224,8 +225,113 @@ type AmcheckSpec struct {
 	Jobs int32 `json:"jobs,omitempty"`
 
 	// excludeDatabases lists database names to skip during pg_amcheck.
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:XValidation:rule="self.all(s, size(s.trim()) > 0 && !s.matches(r'[\\x00-\\x1f\\x7f]'))",message="excludeDatabases entries must be non-blank and free of control characters"
 	// +optional
 	ExcludeDatabases []string `json:"excludeDatabases,omitempty"`
+
+	// includeSchemas restricts pg_amcheck to matching schemas (--schema=<pattern>).
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:XValidation:rule="self.all(s, size(s.trim()) > 0 && !s.matches(r'[\\x00-\\x1f\\x7f]'))",message="includeSchemas entries must be non-blank and free of control characters"
+	// +optional
+	IncludeSchemas []string `json:"includeSchemas,omitempty"`
+
+	// excludeSchemas skips matching schemas during pg_amcheck (--exclude-schema=<pattern>).
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:XValidation:rule="self.all(s, size(s.trim()) > 0 && !s.matches(r'[\\x00-\\x1f\\x7f]'))",message="excludeSchemas entries must be non-blank and free of control characters"
+	// +optional
+	ExcludeSchemas []string `json:"excludeSchemas,omitempty"`
+
+	// includeTables restricts pg_amcheck to matching relations (--table=<pattern>).
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:XValidation:rule="self.all(s, size(s.trim()) > 0 && !s.matches(r'[\\x00-\\x1f\\x7f]'))",message="includeTables entries must be non-blank and free of control characters"
+	// +optional
+	IncludeTables []string `json:"includeTables,omitempty"`
+
+	// excludeTables skips matching relations during pg_amcheck (--exclude-table=<pattern>).
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:XValidation:rule="self.all(s, size(s.trim()) > 0 && !s.matches(r'[\\x00-\\x1f\\x7f]'))",message="excludeTables entries must be non-blank and free of control characters"
+	// +optional
+	ExcludeTables []string `json:"excludeTables,omitempty"`
+}
+
+// SchemaCheckSpec configures optional pg_dump --schema-only catalog verification.
+type SchemaCheckSpec struct {
+	// enabled toggles pg_dump --schema-only verification across non-template connectable databases.
+	// +kubebuilder:default=false
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// excludeDatabases lists database names to skip during schema verification.
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:XValidation:rule="self.all(s, size(s.trim()) > 0 && !s.matches(r'[\\x00-\\x1f\\x7f]'))",message="excludeDatabases entries must be non-blank and free of control characters"
+	// +optional
+	ExcludeDatabases []string `json:"excludeDatabases,omitempty"`
+}
+
+// IsEnabled reports whether schemaCheck is configured and enabled.
+func (s *SchemaCheckSpec) IsEnabled() bool {
+	return s != nil && s.Enabled
+}
+
+// ExpectedExtensionSpec verifies that required PostgreSQL extensions exist in a database.
+type ExpectedExtensionSpec struct {
+	// database is the target database name to inspect.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:XValidation:rule="size(self.trim()) > 0 && !self.matches(r'[\\x00-\\x1f\\x7f]')",message="database must be non-blank and free of control characters"
+	// +required
+	Database string `json:"database"`
+
+	// names lists extension names that must exist in pg_extension.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=128
+	// +kubebuilder:validation:XValidation:rule="self.all(s, size(s.trim()) > 0 && !s.matches(r'[\\x00-\\x1f\\x7f]'))",message="extension names must be non-blank and free of control characters"
+	// +required
+	Names []string `json:"names"`
+}
+
+// HealthChecksSpec configures built-in read-only PostgreSQL health verification presets.
+type HealthChecksSpec struct {
+	// invalidIndexes fails verification if any user-schema index has pg_index.indisvalid = false
+	// across non-template, non-excluded databases.
+	// +kubebuilder:default=false
+	// +optional
+	InvalidIndexes bool `json:"invalidIndexes,omitempty"`
+
+	// dataChecksums fails verification if SHOW data_checksums does not return "on".
+	// +kubebuilder:default=false
+	// +optional
+	DataChecksums bool `json:"dataChecksums,omitempty"`
+
+	// excludeDatabases lists database names to skip during cluster-wide presets such as invalidIndexes.
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:XValidation:rule="self.all(s, size(s.trim()) > 0 && !s.matches(r'[\\x00-\\x1f\\x7f]'))",message="excludeDatabases entries must be non-blank and free of control characters"
+	// +optional
+	ExcludeDatabases []string `json:"excludeDatabases,omitempty"`
+
+	// expectedExtensions verifies that required extensions are installed in target databases.
+	// +listType=map
+	// +listMapKey=database
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	ExpectedExtensions []ExpectedExtensionSpec `json:"expectedExtensions,omitempty"`
+}
+
+// IsEnabled reports whether at least one built-in health check preset is enabled.
+func (h *HealthChecksSpec) IsEnabled() bool {
+	if h == nil {
+		return false
+	}
+	return h.InvalidIndexes || h.DataChecksums || len(h.ExpectedExtensions) > 0
 }
 
 // SQLAssertion defines a fail-closed read-only SQL check returning exactly 1 row x 1 boolean == true.
@@ -242,13 +348,18 @@ type SQLAssertion struct {
 	Database string `json:"database"`
 
 	// query must return exactly 1 row with 1 non-null boolean column equal to true.
-	// Each assertion runs in its own READ ONLY transaction with a 30s statement_timeout
-	// against a cold post-recovery cache. Prefer O(1) checks such as
+	// Each assertion runs in its own READ ONLY transaction with verify.statementTimeout
+	// (default 30s) against a cold post-recovery cache. Prefer O(1) checks such as
 	// "SELECT EXISTS (SELECT 1 FROM schema.table)" over "SELECT count(*) > 0",
 	// schema-qualify table names, and wrap aggregates with COALESCE(..., false).
 	// +kubebuilder:validation:MinLength=1
 	// +required
 	Query string `json:"query"`
+
+	// statementTimeout optionally overrides verify.statementTimeout for this assertion (1ms..24h).
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1ms') && duration(self) <= duration('24h')",message="statementTimeout must be between 1ms and 24h"
+	// +optional
+	StatementTimeout *metav1.Duration `json:"statementTimeout,omitempty"`
 }
 
 // VerifySpec configures restore verification checks.
@@ -274,10 +385,24 @@ type VerifySpec struct {
 	// +optional
 	RequireRPO bool `json:"requireRPO,omitempty"`
 
+	// statementTimeout sets the default PostgreSQL statement_timeout for read-only SQL assertions
+	// and built-in health checks (defaults to 30s; must be between 1ms and 24h).
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1ms') && duration(self) <= duration('24h')",message="statementTimeout must be between 1ms and 24h"
+	// +optional
+	StatementTimeout *metav1.Duration `json:"statementTimeout,omitempty"`
+
 	// amcheck configures pg_amcheck index/heap verification.
 	// +kubebuilder:default={}
 	// +optional
 	Amcheck AmcheckSpec `json:"amcheck,omitzero"`
+
+	// schemaCheck configures optional pg_dump --schema-only catalog verification.
+	// +optional
+	SchemaCheck *SchemaCheckSpec `json:"schemaCheck,omitempty"`
+
+	// healthChecks configures optional built-in read-only PostgreSQL health presets.
+	// +optional
+	HealthChecks *HealthChecksSpec `json:"healthChecks,omitempty"`
 
 	// assertions lists read-only SQL assertions evaluated after recovery.
 	// +listType=map
@@ -299,6 +424,14 @@ type VerifySpec struct {
 	// Falls back to recovery.tolerations when unset.
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+}
+
+// GetStatementTimeout returns the effective SQL statement_timeout (defaults to 30s).
+func (v VerifySpec) GetStatementTimeout() time.Duration {
+	if v.StatementTimeout != nil && v.StatementTimeout.Duration > 0 {
+		return v.StatementTimeout.Duration
+	}
+	return DefaultStatementTimeout
 }
 
 // IsEnabled returns whether verification is enabled (defaults to true).

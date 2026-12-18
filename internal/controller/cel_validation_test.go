@@ -20,6 +20,7 @@ import (
 const (
 	testCELPolicyName = "policy-a"
 	testCELTargetTime = "2026-12-14T00:00:00Z"
+	testOrdersDBName  = "orders"
 )
 
 func newUnstructuredStorageSizePolicy(namespace, name string, storageSize any) *unstructured.Unstructured {
@@ -333,5 +334,139 @@ var _ = Describe("CRD CEL Validation", func() {
 		err = k8sClient.Update(ctx, forensicRun)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("keepClusterFor is immutable"))
+	})
+
+	It("validates verify statementTimeout, amcheck filters, schemaCheck, and healthChecks rules", func() {
+		ns := createTestNamespace("cel-verify-v021")
+
+		basePolicy := func(name string) *v1alpha1.RecoveryPolicy {
+			return &v1alpha1.RecoveryPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: ns,
+				},
+				Spec: v1alpha1.RecoveryPolicySpec{
+					Schedule: "0 3 * * *",
+					Source: v1alpha1.SourceSpec{
+						BarmanObjectStore: &v1alpha1.BarmanObjectStoreSource{
+							ObjectStoreName: "cel-ro-store",
+							ServerName:      "cel-pg",
+						},
+					},
+					Recovery: v1alpha1.RecoverySpec{
+						ImageName:   testPostgresImage,
+						StorageSize: resource.MustParse("10Gi"),
+					},
+				},
+			}
+		}
+
+		By("rejecting zero verify.statementTimeout")
+		zeroTimeout := basePolicy("zero-stmt-timeout")
+		zeroTimeout.Spec.Verify.StatementTimeout = &metav1.Duration{Duration: 0}
+		err := k8sClient.Create(ctx, zeroTimeout)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("statementTimeout must be between 1ms and 24h"))
+
+		By("rejecting >24h verify.statementTimeout")
+		hugeTimeout := basePolicy("huge-stmt-timeout")
+		hugeTimeout.Spec.Verify.StatementTimeout = &metav1.Duration{Duration: 25 * time.Hour}
+		err = k8sClient.Create(ctx, hugeTimeout)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("statementTimeout must be between 1ms and 24h"))
+
+		By("rejecting invalid per-assertion statementTimeout")
+		badAssertTimeout := basePolicy("bad-assert-timeout")
+		badAssertTimeout.Spec.Verify.Assertions = []v1alpha1.SQLAssertion{
+			{
+				Name:             "orders-exists",
+				Database:         testOrdersDBName,
+				Query:            "SELECT true",
+				StatementTimeout: &metav1.Duration{Duration: -1 * time.Second},
+			},
+		}
+		err = k8sClient.Create(ctx, badAssertTimeout)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("statementTimeout must be between 1ms and 24h"))
+
+		By("rejecting blank or control-char amcheck filter entries")
+		blankFilter := basePolicy("blank-amcheck-filter")
+		blankFilter.Spec.Verify.Amcheck.IncludeSchemas = []string{"   "}
+		err = k8sClient.Create(ctx, blankFilter)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("includeSchemas entries must be non-blank and free of control characters"))
+
+		ctrlCharFilter := basePolicy("ctrl-amcheck-filter")
+		ctrlCharFilter.Spec.Verify.Amcheck.ExcludeTables = []string{"public.orders\n--bad"}
+		err = k8sClient.Create(ctx, ctrlCharFilter)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("excludeTables entries must be non-blank and free of control characters"))
+
+		By("rejecting blank schemaCheck.excludeDatabases entries")
+		blankSchemaExcl := basePolicy("blank-schema-excl")
+		blankSchemaExcl.Spec.Verify.SchemaCheck = &v1alpha1.SchemaCheckSpec{
+			Enabled:          true,
+			ExcludeDatabases: []string{""},
+		}
+		err = k8sClient.Create(ctx, blankSchemaExcl)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("excludeDatabases entries must be non-blank and free of control characters"))
+
+		By("rejecting expectedExtensions with empty names list")
+		emptyExtNames := basePolicy("empty-ext-names")
+		emptyExtNames.Spec.Verify.HealthChecks = &v1alpha1.HealthChecksSpec{
+			ExpectedExtensions: []v1alpha1.ExpectedExtensionSpec{
+				{Database: testOrdersDBName, Names: []string{}},
+			},
+		}
+		err = k8sClient.Create(ctx, emptyExtNames)
+		Expect(err).To(HaveOccurred())
+
+		By("rejecting expectedExtensions with blank database name")
+		blankExtDB := basePolicy("blank-ext-db")
+		blankExtDB.Spec.Verify.HealthChecks = &v1alpha1.HealthChecksSpec{
+			ExpectedExtensions: []v1alpha1.ExpectedExtensionSpec{
+				{Database: "   ", Names: []string{"pg_trgm"}},
+			},
+		}
+		err = k8sClient.Create(ctx, blankExtDB)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("database must be non-blank and free of control characters"))
+
+		By("accepting valid v0.2.1 verify configuration")
+		validPolicy := basePolicy("valid-v021-verify")
+		validPolicy.Spec.Verify = v1alpha1.VerifySpec{
+			StatementTimeout: &metav1.Duration{Duration: 45 * time.Second},
+			Amcheck: v1alpha1.AmcheckSpec{
+				Mode:             v1alpha1.AmcheckModeBtree,
+				Jobs:             2,
+				ExcludeDatabases: []string{postgresContainer},
+				IncludeSchemas:   []string{"public"},
+				ExcludeSchemas:   []string{"archive"},
+				IncludeTables:    []string{"public.orders*"},
+				ExcludeTables:    []string{"public.orders_tmp"},
+			},
+			SchemaCheck: &v1alpha1.SchemaCheckSpec{
+				Enabled:          true,
+				ExcludeDatabases: []string{postgresContainer},
+			},
+			HealthChecks: &v1alpha1.HealthChecksSpec{
+				InvalidIndexes:   true,
+				DataChecksums:    true,
+				ExcludeDatabases: []string{postgresContainer},
+				ExpectedExtensions: []v1alpha1.ExpectedExtensionSpec{
+					{Database: testOrdersDBName, Names: []string{"pg_trgm", "uuid-ossp"}},
+				},
+			},
+			Assertions: []v1alpha1.SQLAssertion{
+				{
+					Name:             "orders-exists",
+					Database:         testOrdersDBName,
+					Query:            "SELECT EXISTS (SELECT 1 FROM public.orders)",
+					StatementTimeout: &metav1.Duration{Duration: 2 * time.Minute},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, validPolicy)).To(Succeed())
 	})
 })
