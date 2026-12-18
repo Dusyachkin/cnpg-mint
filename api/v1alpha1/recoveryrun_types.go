@@ -163,6 +163,22 @@ type DrillStatus struct {
 	// +optional
 	AmcheckDurationMillis *int64 `json:"amcheckDurationMillis,omitempty"`
 
+	// schemaCheckPassed indicates whether optional pg_dump --schema-only verification passed (nil when disabled).
+	// +optional
+	SchemaCheckPassed *bool `json:"schemaCheckPassed,omitempty"`
+
+	// schemaCheckDurationMillis is the execution wall time of pg_dump --schema-only verification in milliseconds (nil when disabled).
+	// +optional
+	SchemaCheckDurationMillis *int64 `json:"schemaCheckDurationMillis,omitempty"`
+
+	// healthChecksPassed indicates whether all enabled built-in health checks passed (nil when disabled).
+	// +optional
+	HealthChecksPassed *bool `json:"healthChecksPassed,omitempty"`
+
+	// healthChecks records sanitized per-check outcomes and timings for enabled built-in health presets.
+	// +optional
+	HealthChecks []AssertionResult `json:"healthChecks,omitempty"`
+
 	// assertionsPassed indicates whether all read-only SQL assertions passed.
 	// +optional
 	AssertionsPassed *bool `json:"assertionsPassed,omitempty"`

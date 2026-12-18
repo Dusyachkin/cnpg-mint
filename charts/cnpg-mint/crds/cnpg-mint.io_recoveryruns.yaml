@@ -275,6 +275,44 @@ spec:
                     description: assertionsPassed indicates whether all read-only
                       SQL assertions passed.
                     type: boolean
+                  healthChecks:
+                    description: healthChecks records sanitized per-check outcomes
+                      and timings for enabled built-in health presets.
+                    items:
+                      description: AssertionResult records the sanitized outcome of
+                        a single read-only SQL assertion.
+                      properties:
+                        database:
+                          description: database is the target database name.
+                          type: string
+                        durationMillis:
+                          description: durationMillis is the execution wall time of
+                            this assertion in milliseconds.
+                          format: int64
+                          type: integer
+                        message:
+                          description: |-
+                            message contains a sanitized error reason (SQLSTATE or contract error) when passed is false.
+                            Never contains column values or Postgres DETAIL.
+                          type: string
+                        name:
+                          description: name is the assertion identifier from spec.verify.assertions[].name.
+                          type: string
+                        passed:
+                          description: passed indicates whether the assertion returned
+                            1 row x 1 boolean == true.
+                          type: boolean
+                      required:
+                      - database
+                      - durationMillis
+                      - name
+                      - passed
+                      type: object
+                    type: array
+                  healthChecksPassed:
+                    description: healthChecksPassed indicates whether all enabled
+                      built-in health checks passed (nil when disabled).
+                    type: boolean
                   message:
                     description: message is a sanitized summary (<= 4 KiB) without
                       raw PII or Postgres DETAIL.
@@ -300,6 +338,16 @@ spec:
                       to healthy state in seconds.
                     format: int64
                     type: integer
+                  schemaCheckDurationMillis:
+                    description: schemaCheckDurationMillis is the execution wall time
+                      of pg_dump --schema-only verification in milliseconds (nil when
+                      disabled).
+                    format: int64
+                    type: integer
+                  schemaCheckPassed:
+                    description: schemaCheckPassed indicates whether optional pg_dump
+                      --schema-only verification passed (nil when disabled).
+                    type: boolean
                 required:
                 - passed
                 type: object

@@ -15,6 +15,11 @@ import (
 	"github.com/Dusyachkin/cnpg-mint/internal/worker"
 )
 
+const (
+	testOrdersDB   = "orders"
+	testPostgresDB = "postgres"
+)
+
 func TestBuildVerifyJob(t *testing.T) {
 	policy, run := basePolicyAndRun()
 	policy.Spec.Verify = v1alpha1.VerifySpec{
@@ -26,7 +31,7 @@ func TestBuildVerifyJob(t *testing.T) {
 		Assertions: []v1alpha1.SQLAssertion{
 			{
 				Name:     "orders-not-empty",
-				Database: "orders",
+				Database: testOrdersDB,
 				Query:    "SELECT count(*) > 0 FROM orders",
 			},
 		},
@@ -545,5 +550,105 @@ func TestBuildVerifyJob_SchedulingAndResources(t *testing.T) {
 				assertVerifyJobSecurityContext(t, podSpec, workerImage)
 			}
 		})
+	}
+}
+
+func decodeVerifyJobConfig(t *testing.T, job *batchv1.Job) worker.Config {
+	t.Helper()
+
+	var rawCfg string
+	for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == worker.EnvVerifyConfig {
+			rawCfg = env.Value
+			break
+		}
+	}
+	if rawCfg == "" {
+		t.Fatalf("missing %s env var", worker.EnvVerifyConfig)
+	}
+	var cfg worker.Config
+	if err := json.Unmarshal([]byte(rawCfg), &cfg); err != nil {
+		t.Fatalf("unmarshal verify config: %v", err)
+	}
+	return cfg
+}
+
+func TestBuildVerifyJob_V021VerifyConfig(t *testing.T) {
+	policy, run := basePolicyAndRun()
+	policy.Spec.Verify = v1alpha1.VerifySpec{
+		StatementTimeout: &metav1.Duration{Duration: 45 * time.Second},
+		Amcheck: v1alpha1.AmcheckSpec{
+			Mode:             v1alpha1.AmcheckModeHeapAllIndexed,
+			Jobs:             3,
+			ExcludeDatabases: []string{testPostgresDB},
+			IncludeSchemas:   []string{"public"},
+			ExcludeSchemas:   []string{"archive"},
+			IncludeTables:    []string{"public.orders*"},
+			ExcludeTables:    []string{"public.orders_tmp"},
+		},
+		SchemaCheck: &v1alpha1.SchemaCheckSpec{
+			Enabled:          true,
+			ExcludeDatabases: []string{testPostgresDB},
+		},
+		HealthChecks: &v1alpha1.HealthChecksSpec{
+			InvalidIndexes:   true,
+			DataChecksums:    true,
+			ExcludeDatabases: []string{testPostgresDB},
+			ExpectedExtensions: []v1alpha1.ExpectedExtensionSpec{
+				{Database: testOrdersDB, Names: []string{"pg_trgm", "uuid-ossp"}},
+			},
+		},
+		Assertions: []v1alpha1.SQLAssertion{
+			{
+				Name:             "orders-exists",
+				Database:         testOrdersDB,
+				Query:            "SELECT EXISTS (SELECT 1 FROM public.orders)",
+				StatementTimeout: &metav1.Duration{Duration: 90 * time.Second},
+			},
+		},
+	}
+
+	job, err := BuildVerifyJob(policy, run, "mint-c1", "mint-c1-verify", "ghcr.io/dusyachkin/cnpg-mint-worker:v0.2.1")
+	if err != nil {
+		t.Fatalf("BuildVerifyJob: %v", err)
+	}
+
+	cfg := decodeVerifyJobConfig(t, job)
+	assertV021VerifyConfig(t, cfg)
+
+	// Disabled SchemaCheck and empty HealthChecks must be omitted from JSON.
+	policy.Spec.Verify.SchemaCheck = &v1alpha1.SchemaCheckSpec{Enabled: false}
+	policy.Spec.Verify.HealthChecks = &v1alpha1.HealthChecksSpec{}
+	jobDisabled, err := BuildVerifyJob(policy, run, "mint-c1", "mint-c1-verify", "ghcr.io/dusyachkin/cnpg-mint-worker:v0.2.1")
+	if err != nil {
+		t.Fatalf("BuildVerifyJob (disabled): %v", err)
+	}
+	cfgDisabled := decodeVerifyJobConfig(t, jobDisabled)
+	if cfgDisabled.SchemaCheck != nil || cfgDisabled.HealthChecks != nil {
+		t.Errorf("expected disabled SchemaCheck/HealthChecks to be omitted, got schema=%+v health=%+v",
+			cfgDisabled.SchemaCheck, cfgDisabled.HealthChecks)
+	}
+}
+
+func assertV021VerifyConfig(t *testing.T, cfg worker.Config) {
+	t.Helper()
+
+	if cfg.StatementTimeout != "45s" {
+		t.Errorf("StatementTimeout = %q, want 45s", cfg.StatementTimeout)
+	}
+	if !reflect.DeepEqual(cfg.Amcheck.IncludeSchemas, []string{"public"}) ||
+		!reflect.DeepEqual(cfg.Amcheck.ExcludeSchemas, []string{"archive"}) ||
+		!reflect.DeepEqual(cfg.Amcheck.IncludeTables, []string{"public.orders*"}) ||
+		!reflect.DeepEqual(cfg.Amcheck.ExcludeTables, []string{"public.orders_tmp"}) {
+		t.Errorf("Amcheck filters mismatch: %+v", cfg.Amcheck)
+	}
+	if cfg.SchemaCheck == nil || !cfg.SchemaCheck.Enabled || !reflect.DeepEqual(cfg.SchemaCheck.ExcludeDatabases, []string{testPostgresDB}) {
+		t.Errorf("SchemaCheck mismatch: %+v", cfg.SchemaCheck)
+	}
+	if cfg.HealthChecks == nil || !cfg.HealthChecks.InvalidIndexes || !cfg.HealthChecks.DataChecksums || len(cfg.HealthChecks.ExpectedExtensions) != 1 {
+		t.Errorf("HealthChecks mismatch: %+v", cfg.HealthChecks)
+	}
+	if len(cfg.Assertions) != 1 || cfg.Assertions[0].StatementTimeout == nil || cfg.Assertions[0].StatementTimeout.Duration != 90*time.Second {
+		t.Errorf("Assertion StatementTimeout mismatch: %+v", cfg.Assertions)
 	}
 }

@@ -1,15 +1,16 @@
 package worker
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -37,6 +38,7 @@ const (
 	// DefaultStatementTimeout is used when Config.StatementTimeout is empty.
 	DefaultStatementTimeout = 30 * time.Second
 
+	defaultPostgresDB           = "postgres"
 	defaultAmcheckJobs    int32 = 2
 	maxAmcheckStderrBytes int   = 256
 	maxGeneralErrBytes    int   = 200
@@ -45,9 +47,11 @@ const (
 
 // Config is the verify-worker input contract passed via MINT_VERIFY_CONFIG.
 type Config struct {
-	Amcheck          AmcheckConfig           `json:"amcheck"`
-	Assertions       []v1alpha1.SQLAssertion `json:"assertions,omitempty"`
-	StatementTimeout string                  `json:"statementTimeout"`
+	Amcheck          AmcheckConfig              `json:"amcheck"`
+	SchemaCheck      *v1alpha1.SchemaCheckSpec  `json:"schemaCheck,omitempty"`
+	HealthChecks     *v1alpha1.HealthChecksSpec `json:"healthChecks,omitempty"`
+	Assertions       []v1alpha1.SQLAssertion    `json:"assertions,omitempty"`
+	StatementTimeout string                     `json:"statementTimeout"`
 }
 
 // AmcheckConfig configures pg_amcheck execution.
@@ -55,17 +59,25 @@ type AmcheckConfig struct {
 	Mode             v1alpha1.AmcheckMode `json:"mode"`
 	Jobs             int32                `json:"jobs"`
 	ExcludeDatabases []string             `json:"excludeDatabases,omitempty"`
+	IncludeSchemas   []string             `json:"includeSchemas,omitempty"`
+	ExcludeSchemas   []string             `json:"excludeSchemas,omitempty"`
+	IncludeTables    []string             `json:"includeTables,omitempty"`
+	ExcludeTables    []string             `json:"excludeTables,omitempty"`
 }
 
 // Result is the verify-worker output contract written to /dev/termination-log.
 type Result struct {
-	Passed                bool                       `json:"passed"`
-	AmcheckPassed         bool                       `json:"amcheckPassed"`
-	AssertionsPassed      bool                       `json:"assertionsPassed"`
-	AmcheckDurationMillis *int64                     `json:"amcheckDurationMillis,omitempty"`
-	Assertions            []v1alpha1.AssertionResult `json:"assertions,omitempty"`
-	BaseBackupTime        *time.Time                 `json:"baseBackupTime,omitempty"`
-	Message               string                     `json:"message"`
+	Passed                    bool                       `json:"passed"`
+	AmcheckPassed             bool                       `json:"amcheckPassed"`
+	AssertionsPassed          bool                       `json:"assertionsPassed"`
+	AmcheckDurationMillis     *int64                     `json:"amcheckDurationMillis,omitempty"`
+	SchemaCheckPassed         *bool                      `json:"schemaCheckPassed,omitempty"`
+	SchemaCheckDurationMillis *int64                     `json:"schemaCheckDurationMillis,omitempty"`
+	HealthChecksPassed        *bool                      `json:"healthChecksPassed,omitempty"`
+	HealthChecks              []v1alpha1.AssertionResult `json:"healthChecks,omitempty"`
+	Assertions                []v1alpha1.AssertionResult `json:"assertions,omitempty"`
+	BaseBackupTime            *time.Time                 `json:"baseBackupTime,omitempty"`
+	Message                   string                     `json:"message"`
 }
 
 // ExecFunc executes an external command, returning captured stderr, exit code, and error.
@@ -77,12 +89,13 @@ type AssertionFunc func(ctx context.Context, assertion v1alpha1.SQLAssertion, st
 // BackupLabelFunc reads the base backup timestamp from PostgreSQL's backup_label.old metadata.
 type BackupLabelFunc func(ctx context.Context) (*time.Time, error)
 
-// DefaultExec runs a command via os/exec, discarding stdout so raw row data is never captured.
+// DefaultExec runs a command via os/exec, discarding stdout so raw row data is never captured
+// and bounding captured stderr to maxAmcheckCaptureBytes.
 func DefaultExec(ctx context.Context, name string, args ...string) ([]byte, int, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdout = io.Discard
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &limitedBuffer{limit: maxAmcheckCaptureBytes}
+	cmd.Stderr = stderr
 
 	err := cmd.Run()
 	if err == nil {
@@ -132,6 +145,9 @@ func ExecutePGXAssertion(
 		_ = tx.Rollback(cleanupCtx)
 	}()
 
+	if statementTimeout < time.Millisecond {
+		statementTimeout = DefaultStatementTimeout
+	}
 	timeoutSQL := fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", statementTimeout.Milliseconds())
 	if _, err := tx.Exec(ctx, timeoutSQL); err != nil {
 		return err
@@ -198,7 +214,7 @@ func ReadPGBackupLabelTime(ctx context.Context) (*time.Time, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse postgres config: %w", err)
 	}
-	connCfg.Database = "postgres"
+	connCfg.Database = defaultPostgresDB
 	if connCfg.ConnectTimeout == 0 {
 		connCfg.ConnectTimeout = 10 * time.Second
 	}
@@ -243,23 +259,37 @@ func ReadPGBackupLabelTime(ctx context.Context) (*time.Time, error) {
 	return &utc, nil
 }
 
-// Runner orchestrates pg_amcheck and SQL assertions for a verification job.
+// Runner orchestrates health presets, SQL assertions, optional schema checks,
+// and pg_amcheck for a verification job.
 type Runner struct {
-	Config            Config
-	Exec              ExecFunc
-	Executor          AssertionFunc
-	WaitReady         func(ctx context.Context) error
-	BackupLabelReader BackupLabelFunc
+	Config                     Config
+	Exec                       ExecFunc
+	AmcheckExec                ExecFunc
+	Executor                   AssertionFunc
+	WaitReady                  func(ctx context.Context) error
+	BackupLabelReader          BackupLabelFunc
+	ListDatabases              ListDatabasesFunc
+	DataChecksumsChecker       DataChecksumsFunc
+	InvalidIndexesChecker      InvalidIndexesFunc
+	InstalledExtensionsChecker InstalledExtensionsFunc
+	Logger                     *slog.Logger
 }
 
-// NewRunner constructs a Runner with default command, pgx, backup_label, and readiness wait executors.
+// NewRunner constructs a Runner with default command, pgx, backup_label,
+// health-check, structured stdout logging, and readiness wait executors.
 func NewRunner(cfg Config) *Runner {
 	return &Runner{
-		Config:            cfg,
-		Exec:              DefaultExec,
-		Executor:          ExecutePGXAssertion,
-		WaitReady:         DefaultWaitReady,
-		BackupLabelReader: ReadPGBackupLabelTime,
+		Config:                     cfg,
+		Exec:                       DefaultExec,
+		AmcheckExec:                DefaultAmcheckExec,
+		Executor:                   ExecutePGXAssertion,
+		WaitReady:                  DefaultWaitReady,
+		BackupLabelReader:          ReadPGBackupLabelTime,
+		ListDatabases:              ListPGDatabases,
+		DataChecksumsChecker:       QueryPGDataChecksums,
+		InvalidIndexesChecker:      QueryPGInvalidIndexes,
+		InstalledExtensionsChecker: QueryPGInstalledExtensions,
+		Logger:                     NewStdoutLogger(os.Stdout),
 	}
 }
 
@@ -285,7 +315,7 @@ func waitReady(
 	if cfgErr != nil {
 		return fmt.Errorf("invalid postgres configuration: %w", cfgErr)
 	}
-	pgCfg.Database = "postgres"
+	pgCfg.Database = defaultPostgresDB
 
 	addr := net.JoinHostPort(host, port)
 	deadline := time.Now().Add(totalTimeout)
@@ -320,7 +350,8 @@ func waitReady(
 	}
 }
 
-// Run executes configured SQL assertions and pg_amcheck, returning a sanitized Result.
+// Run executes configured health checks, SQL assertions, optional schema checks,
+// and pg_amcheck, returning a sanitized Result.
 func (r *Runner) Run(ctx context.Context) Result {
 	res := Result{
 		AmcheckPassed:    true,
@@ -328,34 +359,48 @@ func (r *Runner) Run(ctx context.Context) Result {
 	}
 
 	if r.WaitReady != nil {
+		waitStart := time.Now()
 		if err := r.WaitReady(ctx); err != nil {
-			return Result{
+			msg := sanitizeConnectError(err)
+			r.logger().Error("PostgreSQL readiness check failed",
+				"durationMs", max(int64(0), time.Since(waitStart).Milliseconds()),
+				"reason", msg,
+			)
+			failRes := Result{
 				Passed:           false,
 				AmcheckPassed:    false,
 				AssertionsPassed: false,
-				Message:          sanitizeConnectError(err),
+				Message:          msg,
 			}
+			if r.Config.HealthChecks.IsEnabled() {
+				failRes.HealthChecksPassed = new(false)
+			}
+			if r.Config.SchemaCheck.IsEnabled() {
+				failRes.SchemaCheckPassed = new(false)
+			}
+			return failRes
 		}
+		r.logger().Info("PostgreSQL connection ready",
+			"durationMs", max(int64(0), time.Since(waitStart).Milliseconds()),
+		)
 	}
 
 	if r.BackupLabelReader != nil {
 		if ts, err := r.BackupLabelReader(ctx); err == nil && ts != nil && !ts.IsZero() {
 			utc := ts.UTC()
 			res.BaseBackupTime = &utc
+			r.logger().Info("Read base backup timestamp from backup_label.old",
+				"baseBackupTime", utc.Format(time.RFC3339),
+			)
 		}
 	}
 
+	defaultTimeout, timeoutErr := validateStatementTimeout(r.Config.StatementTimeout)
 	var failures []string
 
-	// 1. Run SQL assertions first for fast feedback on data integrity.
-	assertionResults, errMsgs := r.runAssertions(ctx)
-	res.Assertions = assertionResults
-	if len(errMsgs) > 0 {
-		res.AssertionsPassed = false
-		failures = append(failures, errMsgs...)
-	}
+	failures = append(failures, r.runSQLVerificationStages(ctx, &res, defaultTimeout, timeoutErr)...)
 
-	// 2. Run pg_amcheck.
+	// 4. Run pg_amcheck last since --install-missing may create the amcheck extension in quarantine.
 	amcheckDur, errMsg := r.runAmcheck(ctx)
 	res.AmcheckDurationMillis = amcheckDur
 	if errMsg != "" {
@@ -363,72 +408,108 @@ func (r *Runner) Run(ctx context.Context) Result {
 		failures = append(failures, errMsg)
 	}
 
-	res.Passed = res.AmcheckPassed && res.AssertionsPassed
+	healthOK := res.HealthChecksPassed == nil || *res.HealthChecksPassed
+	schemaOK := res.SchemaCheckPassed == nil || *res.SchemaCheckPassed
+	res.Passed = res.AmcheckPassed && res.AssertionsPassed && healthOK && schemaOK
 	if res.Passed {
 		res.Message = "verification passed"
 	} else {
 		res.Message = strings.Join(failures, "; ")
 	}
+
+	r.logger().Info("Completed verification run",
+		"passed", res.Passed,
+		"amcheckPassed", res.AmcheckPassed,
+		"assertionsPassed", res.AssertionsPassed,
+		"healthChecks", boolPtrStatus(res.HealthChecksPassed),
+		"schemaCheck", boolPtrStatus(res.SchemaCheckPassed),
+	)
 	return res
 }
 
-func (r *Runner) runAmcheck(ctx context.Context) (*int64, string) {
-	mode := r.Config.Amcheck.Mode
-	if mode == "" {
-		mode = v1alpha1.AmcheckModeBtree
-	}
-	if mode == v1alpha1.AmcheckModeNone {
-		return nil, ""
-	}
-	if mode != v1alpha1.AmcheckModeBtree && mode != v1alpha1.AmcheckModeHeapAllIndexed {
-		return nil, fmt.Sprintf("invalid amcheck mode %q", sanitizeShortText(string(mode), 32))
-	}
-
-	args := buildAmcheckArgs(mode, r.Config.Amcheck.Jobs, r.Config.Amcheck.ExcludeDatabases)
-
-	execFn := r.Exec
-	if execFn == nil {
-		execFn = DefaultExec
-	}
-
-	start := time.Now()
-	stderr, exitCode, err := execFn(ctx, "pg_amcheck", args...)
-	dur := max(int64(0), time.Since(start).Milliseconds())
-	if err != nil {
-		return &dur, sanitizeAmcheckError(exitCode, stderr, err)
-	}
-	return &dur, ""
-}
-
-func buildAmcheckArgs(mode v1alpha1.AmcheckMode, jobs int32, excludeDatabases []string) []string {
-	if jobs <= 0 {
-		jobs = defaultAmcheckJobs
-	}
-	args := []string{
-		"--install-missing",
-		"--all",
-		fmt.Sprintf("--jobs=%d", jobs),
-	}
-	if mode == v1alpha1.AmcheckModeHeapAllIndexed {
-		args = append(args, "--heapallindexed")
-	}
-	for _, db := range excludeDatabases {
-		if db == "" {
-			continue
+func (r *Runner) runSQLVerificationStages(
+	ctx context.Context,
+	res *Result,
+	defaultTimeout time.Duration,
+	timeoutErr error,
+) []string {
+	sqlStagesEnabled := r.Config.HealthChecks.IsEnabled() || len(r.Config.Assertions) > 0 || r.Config.SchemaCheck.IsEnabled()
+	if timeoutErr != nil && sqlStagesEnabled {
+		msg := fmt.Sprintf("invalid statementTimeout: %s", sanitizeShortText(timeoutErr.Error(), maxGeneralErrBytes))
+		r.logger().Error("Rejected invalid statementTimeout", "reason", msg)
+		if r.Config.HealthChecks.IsEnabled() {
+			res.HealthChecksPassed = new(false)
 		}
-		args = append(args, fmt.Sprintf("--exclude-database=%s", db))
+		if len(r.Config.Assertions) > 0 {
+			res.AssertionsPassed = false
+		}
+		if r.Config.SchemaCheck.IsEnabled() {
+			res.SchemaCheckPassed = new(false)
+		}
+		return []string{msg}
 	}
-	return args
+
+	var failures []string
+	// 1. Run built-in read-only DB health presets (before pg_amcheck --install-missing).
+	failures = append(failures, r.executeConfiguredHealthChecks(ctx, res, defaultTimeout)...)
+
+	// 2. Run read-only SQL assertions (before pg_amcheck --install-missing).
+	assertionResults, errMsgs := r.runAssertions(ctx, defaultTimeout)
+	res.Assertions = assertionResults
+	if len(errMsgs) > 0 {
+		res.AssertionsPassed = false
+		failures = append(failures, errMsgs...)
+	}
+
+	// 3. Run optional pg_dump --schema-only catalog verification.
+	failures = append(failures, r.executeConfiguredSchemaCheck(ctx, res, defaultTimeout)...)
+	return failures
 }
 
-func (r *Runner) runAssertions(ctx context.Context) ([]v1alpha1.AssertionResult, []string) {
+func boolPtrStatus(v *bool) string {
+	if v == nil {
+		return "skipped"
+	}
+	if *v {
+		return "passed"
+	}
+	return "failed"
+}
+
+func (r *Runner) executeConfiguredHealthChecks(
+	ctx context.Context,
+	res *Result,
+	defaultTimeout time.Duration,
+) []string {
+	if !r.Config.HealthChecks.IsEnabled() {
+		return nil
+	}
+	hcPassed, hcResults, hcErrs := r.runHealthChecks(ctx, defaultTimeout)
+	res.HealthChecksPassed = hcPassed
+	res.HealthChecks = hcResults
+	return hcErrs
+}
+
+func (r *Runner) executeConfiguredSchemaCheck(
+	ctx context.Context,
+	res *Result,
+	defaultTimeout time.Duration,
+) []string {
+	if !r.Config.SchemaCheck.IsEnabled() {
+		return nil
+	}
+	scPassed, scDur, scErr := r.runSchemaCheck(ctx, defaultTimeout)
+	res.SchemaCheckPassed = scPassed
+	res.SchemaCheckDurationMillis = scDur
+	if scErr != "" {
+		return []string{scErr}
+	}
+	return nil
+}
+
+func (r *Runner) runAssertions(ctx context.Context, defaultTimeout time.Duration) ([]v1alpha1.AssertionResult, []string) {
 	if len(r.Config.Assertions) == 0 {
 		return nil, nil
-	}
-
-	timeout, err := validateStatementTimeout(r.Config.StatementTimeout)
-	if err != nil {
-		return nil, []string{fmt.Sprintf("invalid statementTimeout: %s", sanitizeShortText(err.Error(), maxGeneralErrBytes))}
 	}
 
 	executor := r.Executor
@@ -448,20 +529,52 @@ func (r *Runner) runAssertions(ctx context.Context) ([]v1alpha1.AssertionResult,
 				Message:        "invalid assertion config",
 			})
 			failures = append(failures, fmt.Sprintf("assertion %q failed: invalid assertion config", assertion.Name))
+			r.logger().Error("Assertion failed",
+				"assertion", assertion.Name,
+				"database", assertion.Database,
+				"reason", "invalid assertion config",
+			)
 			continue
 		}
+
+		timeout, tErr := resolveAssertionTimeout(assertion, defaultTimeout)
+		if tErr != nil {
+			reason := fmt.Sprintf("invalid statementTimeout: %s", sanitizeShortText(tErr.Error(), maxGeneralErrBytes))
+			results = append(results, v1alpha1.AssertionResult{
+				Name:           assertion.Name,
+				Database:       assertion.Database,
+				Passed:         false,
+				DurationMillis: 0,
+				Message:        reason,
+			})
+			failures = append(failures, fmt.Sprintf("assertion %q failed: %s", assertion.Name, reason))
+			r.logger().Error("Assertion failed",
+				"assertion", assertion.Name,
+				"database", assertion.Database,
+				"reason", reason,
+			)
+			continue
+		}
+
 		start := time.Now()
 		execErr := executor(ctx, assertion, timeout)
 		dur := max(int64(0), time.Since(start).Milliseconds())
 		if execErr != nil {
+			reason := sanitizeAssertionReason(execErr)
 			results = append(results, v1alpha1.AssertionResult{
 				Name:           assertion.Name,
 				Database:       assertion.Database,
 				Passed:         false,
 				DurationMillis: dur,
-				Message:        sanitizeAssertionReason(execErr),
+				Message:        reason,
 			})
 			failures = append(failures, sanitizeAssertionError(assertion.Name, execErr))
+			r.logger().Error("Assertion failed",
+				"assertion", assertion.Name,
+				"database", assertion.Database,
+				"durationMs", dur,
+				"reason", reason,
+			)
 			continue
 		}
 		results = append(results, v1alpha1.AssertionResult{
@@ -470,8 +583,27 @@ func (r *Runner) runAssertions(ctx context.Context) ([]v1alpha1.AssertionResult,
 			Passed:         true,
 			DurationMillis: dur,
 		})
+		r.logger().Info("Assertion passed",
+			"assertion", assertion.Name,
+			"database", assertion.Database,
+			"durationMs", dur,
+		)
 	}
 	return results, failures
+}
+
+func resolveAssertionTimeout(assertion v1alpha1.SQLAssertion, fallback time.Duration) (time.Duration, error) {
+	if assertion.StatementTimeout == nil {
+		return fallback, nil
+	}
+	d := assertion.StatementTimeout.Duration
+	if d <= 0 || d.Milliseconds() < 1 {
+		return 0, errors.New("must be >= 1ms")
+	}
+	if d > 24*time.Hour {
+		return 0, errors.New("must be <= 24h")
+	}
+	return d, nil
 }
 
 func validateStatementTimeout(raw string) (time.Duration, error) {
@@ -532,6 +664,8 @@ func sanitizeAmcheckError(exitCode int, stderr []byte, err error) string {
 	return fmt.Sprintf("pg_amcheck failed: %s", sanitizeShortText(err.Error(), maxAmcheckStderrBytes))
 }
 
+var sensitiveLinePrefixRe = regexp.MustCompile(`^([A-Z0-9_.-]+:\s+)?(DETAIL|CONTEXT|HINT):`)
+
 func stripSensitiveLines(s string) string {
 	lines := strings.Split(s, "\n")
 	kept := make([]string, 0, len(lines))
@@ -541,10 +675,7 @@ func stripSensitiveLines(s string) string {
 			continue
 		}
 		upper := strings.ToUpper(trimmed)
-		if strings.HasPrefix(upper, "DETAIL:") ||
-			strings.HasPrefix(upper, "CONTEXT:") ||
-			strings.HasPrefix(upper, "HINT:") ||
-			strings.HasPrefix(upper, "LINE ") {
+		if sensitiveLinePrefixRe.MatchString(upper) || strings.HasPrefix(upper, "LINE ") {
 			continue
 		}
 		kept = append(kept, trimmed)
@@ -589,10 +720,10 @@ func marshalBoundedResult(res Result, maxBytes int) ([]byte, error) {
 		return encoded, err
 	}
 
-	// Step C: res.Assertions exceeds maxBytes even with a minimal top-level Message.
-	if kept := selectBoundedAssertions(res, maxBytes); len(kept) > 0 {
-		candidate := res
-		candidate.Assertions = kept
+	// Step C: pack failed HealthChecks and failed Assertions first so passed items
+	// in one slice never crowd out failed items in the other or wipe res.Message.
+	candidate := packBoundedChecks(res, maxBytes)
+	if len(candidate.HealthChecks) > 0 || len(candidate.Assertions) > 0 {
 		if encoded, ok, err := fitMessage(candidate, res.Message, maxBytes); err != nil || ok {
 			return encoded, err
 		}
@@ -602,9 +733,10 @@ func marshalBoundedResult(res Result, maxBytes int) ([]byte, error) {
 		}
 	}
 
-	// Final fallback: drop per-assertion slice and binary-search top-level Message.
+	// Final fallback: drop per-check slices and binary-search top-level Message.
 	fallback := res
 	fallback.Assertions = nil
+	fallback.HealthChecks = nil
 	if encoded, ok, err := fitMessage(fallback, res.Message, maxBytes); err != nil || ok {
 		return encoded, err
 	}
@@ -613,19 +745,80 @@ func marshalBoundedResult(res Result, maxBytes int) ([]byte, error) {
 	return json.Marshal(fallback)
 }
 
-// selectBoundedAssertions prioritizes failed assertions ahead of passed assertions,
+func packBoundedChecks(res Result, maxBytes int) Result {
+	hcPrio, hcNumFailed := prioritizeFailedAssertions(res.HealthChecks)
+	asPrio, asNumFailed := prioritizeFailedAssertions(res.Assertions)
+	hcFailed, hcPassed := hcPrio[:hcNumFailed], hcPrio[hcNumFailed:]
+	asFailed, asPassed := asPrio[:asNumFailed], asPrio[asNumFailed:]
+
+	minMsg := boundedMessageSeed(res.Message, minBoundedMsgBudget)
+	setHC := func(r *Result, items []v1alpha1.AssertionResult) { r.HealthChecks = items }
+	setAs := func(r *Result, items []v1alpha1.AssertionResult) { r.Assertions = items }
+
+	candidate := res
+	candidate.HealthChecks = nil
+	candidate.Assertions = nil
+
+	// Phase 1: fit all failed items from both slices together with minMsg.
+	bothFailed := candidate
+	bothFailed.HealthChecks = hcFailed
+	bothFailed.Assertions = asFailed
+	bothFailed.Message = minMsg
+	if encoded, err := json.Marshal(bothFailed); err == nil && len(encoded) <= maxBytes {
+		candidate.HealthChecks = hcFailed
+		candidate.Assertions = asFailed
+		// Phase 2: greedily append passed items only while space remains alongside minMsg.
+		if len(hcPassed) > 0 {
+			combinedHC := slices.Concat(candidate.HealthChecks, hcPassed)
+			if k := maxFittingChecks(candidate, combinedHC, setHC, minMsg, maxBytes); k > len(candidate.HealthChecks) {
+				candidate.HealthChecks = combinedHC[:k]
+			}
+		}
+		if len(asPassed) > 0 {
+			combinedAs := slices.Concat(candidate.Assertions, asPassed)
+			if k := maxFittingChecks(candidate, combinedAs, setAs, minMsg, maxBytes); k > len(candidate.Assertions) {
+				candidate.Assertions = combinedAs[:k]
+			}
+		}
+		return candidate
+	}
+
+	// Phase 1b: failed items exceed maxBytes; split budget fairly when both slices have failures.
+	baseForSplit := candidate
+	baseForSplit.Message = minMsg
+	baseEncoded, _ := json.Marshal(baseForSplit)
+	hcBudget := maxBytes
+	if len(hcFailed) > 0 && len(asFailed) > 0 {
+		remaining := max(0, maxBytes-len(baseEncoded))
+		hcBudget = len(baseEncoded) + remaining/2
+	}
+	if len(hcFailed) > 0 {
+		candidate.HealthChecks = selectBoundedChecks(candidate, hcFailed, setHC, hcBudget)
+	}
+	if len(asFailed) > 0 {
+		candidate.Assertions = selectBoundedChecks(candidate, asFailed, setAs, maxBytes)
+	}
+	return candidate
+}
+
+// selectBoundedChecks prioritizes failed items ahead of passed items,
 // strips per-item messages on excess failures if needed, and shrinks the slice to fit maxBytes.
-func selectBoundedAssertions(res Result, maxBytes int) []v1alpha1.AssertionResult {
-	if len(res.Assertions) == 0 {
+func selectBoundedChecks(
+	res Result,
+	items []v1alpha1.AssertionResult,
+	setter func(*Result, []v1alpha1.AssertionResult),
+	maxBytes int,
+) []v1alpha1.AssertionResult {
+	if len(items) == 0 {
 		return nil
 	}
-	prioritized, numFailed := prioritizeFailedAssertions(res.Assertions)
+	prioritized, numFailed := prioritizeFailedAssertions(items)
 	minMsg := boundedMessageSeed(res.Message, minBoundedMsgBudget)
-	k := maxFittingAssertions(res, prioritized, minMsg, maxBytes)
+	k := maxFittingChecks(res, prioritized, setter, minMsg, maxBytes)
 	kept := prioritized[:k]
 
 	if numFailed > 0 && k < numFailed {
-		if kNoMsg := maxFittingAssertions(res, prioritized[:numFailed], "", maxBytes); kNoMsg > k {
+		if kNoMsg := maxFittingChecks(res, prioritized[:numFailed], setter, "", maxBytes); kNoMsg > k {
 			k = kNoMsg
 			kept = prioritized[:k]
 		}
@@ -635,12 +828,12 @@ func selectBoundedAssertions(res Result, maxBytes int) []v1alpha1.AssertionResul
 		for i := max(1, k/2); i < len(compact); i++ {
 			compact[i].Message = ""
 		}
-		if kCompact := maxFittingAssertions(res, compact, "", maxBytes); kCompact > k {
+		if kCompact := maxFittingChecks(res, compact, setter, "", maxBytes); kCompact > k {
 			kept = compact[:kCompact]
 		}
 	}
 	if len(kept) == 0 {
-		if kAny := maxFittingAssertions(res, prioritized, "", maxBytes); kAny > 0 {
+		if kAny := maxFittingChecks(res, prioritized, setter, "", maxBytes); kAny > 0 {
 			kept = prioritized[:kAny]
 		}
 	}
@@ -709,9 +902,10 @@ func fitMessage(candidate Result, origMsg string, maxBytes int) ([]byte, bool, e
 	return best, true, nil
 }
 
-func maxFittingAssertions(
+func maxFittingChecks(
 	base Result,
 	items []v1alpha1.AssertionResult,
+	setter func(*Result, []v1alpha1.AssertionResult),
 	msgSeed string,
 	maxBytes int,
 ) int {
@@ -720,7 +914,7 @@ func maxFittingAssertions(
 	for low <= high {
 		mid := low + (high-low)/2
 		candidate := base
-		candidate.Assertions = items[:mid]
+		setter(&candidate, items[:mid])
 		candidate.Message = msgSeed
 		encoded, err := json.Marshal(candidate)
 		if err != nil {

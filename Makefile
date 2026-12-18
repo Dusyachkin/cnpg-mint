@@ -174,8 +174,13 @@ helm-sync-crds: manifests ## Sync generated CRDs into the Helm chart crds/ direc
 	mkdir -p charts/cnpg-mint/crds
 	cp config/crd/bases/*.yaml charts/cnpg-mint/crds/
 
+.PHONY: helm-sync-dashboard
+helm-sync-dashboard: ## Sync Grafana dashboard JSON into the Helm chart dashboards/ directory.
+	mkdir -p charts/cnpg-mint/dashboards
+	cp examples/monitoring/grafana-dashboard.json charts/cnpg-mint/dashboards/cnpg-mint.json
+
 .PHONY: helm-lint
-helm-lint: helm-sync-crds ## Lint the Helm chart.
+helm-lint: helm-sync-crds helm-sync-dashboard ## Lint the Helm chart.
 	helm lint charts/cnpg-mint
 
 ##@ Deployment

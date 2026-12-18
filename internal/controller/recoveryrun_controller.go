@@ -478,6 +478,10 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 	applyBaseBackupRPOFallback(run, workerRes.BaseBackupTime, recoveryStart)
 	run.Status.Drill.AmcheckPassed = new(workerRes.AmcheckPassed)
 	run.Status.Drill.AmcheckDurationMillis = workerRes.AmcheckDurationMillis
+	run.Status.Drill.SchemaCheckPassed = workerRes.SchemaCheckPassed
+	run.Status.Drill.SchemaCheckDurationMillis = workerRes.SchemaCheckDurationMillis
+	run.Status.Drill.HealthChecksPassed = workerRes.HealthChecksPassed
+	run.Status.Drill.HealthChecks = slices.Clone(workerRes.HealthChecks)
 	run.Status.Drill.AssertionsPassed = new(workerRes.AssertionsPassed)
 	run.Status.Drill.Assertions = slices.Clone(workerRes.Assertions)
 

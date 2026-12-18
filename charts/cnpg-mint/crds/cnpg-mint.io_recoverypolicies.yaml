@@ -456,8 +456,62 @@ spec:
                         description: excludeDatabases lists database names to skip
                           during pg_amcheck.
                         items:
+                          maxLength: 256
                           type: string
+                        maxItems: 128
                         type: array
+                        x-kubernetes-validations:
+                        - message: excludeDatabases entries must be non-blank and
+                            free of control characters
+                          rule: self.all(s, size(s.trim()) > 0 && !s.matches(r'[\x00-\x1f\x7f]'))
+                      excludeSchemas:
+                        description: excludeSchemas skips matching schemas during
+                          pg_amcheck (--exclude-schema=<pattern>).
+                        items:
+                          maxLength: 256
+                          type: string
+                        maxItems: 128
+                        type: array
+                        x-kubernetes-validations:
+                        - message: excludeSchemas entries must be non-blank and free
+                            of control characters
+                          rule: self.all(s, size(s.trim()) > 0 && !s.matches(r'[\x00-\x1f\x7f]'))
+                      excludeTables:
+                        description: excludeTables skips matching relations during
+                          pg_amcheck (--exclude-table=<pattern>).
+                        items:
+                          maxLength: 256
+                          type: string
+                        maxItems: 128
+                        type: array
+                        x-kubernetes-validations:
+                        - message: excludeTables entries must be non-blank and free
+                            of control characters
+                          rule: self.all(s, size(s.trim()) > 0 && !s.matches(r'[\x00-\x1f\x7f]'))
+                      includeSchemas:
+                        description: includeSchemas restricts pg_amcheck to matching
+                          schemas (--schema=<pattern>).
+                        items:
+                          maxLength: 256
+                          type: string
+                        maxItems: 128
+                        type: array
+                        x-kubernetes-validations:
+                        - message: includeSchemas entries must be non-blank and free
+                            of control characters
+                          rule: self.all(s, size(s.trim()) > 0 && !s.matches(r'[\x00-\x1f\x7f]'))
+                      includeTables:
+                        description: includeTables restricts pg_amcheck to matching
+                          relations (--table=<pattern>).
+                        items:
+                          maxLength: 256
+                          type: string
+                        maxItems: 128
+                        type: array
+                        x-kubernetes-validations:
+                        - message: includeTables entries must be non-blank and free
+                            of control characters
+                          rule: self.all(s, size(s.trim()) > 0 && !s.matches(r'[\x00-\x1f\x7f]'))
                       jobs:
                         default: 2
                         description: jobs sets parallelism (--jobs) for pg_amcheck.
@@ -496,12 +550,20 @@ spec:
                         query:
                           description: |-
                             query must return exactly 1 row with 1 non-null boolean column equal to true.
-                            Each assertion runs in its own READ ONLY transaction with a 30s statement_timeout
-                            against a cold post-recovery cache. Prefer O(1) checks such as
+                            Each assertion runs in its own READ ONLY transaction with verify.statementTimeout
+                            (default 30s) against a cold post-recovery cache. Prefer O(1) checks such as
                             "SELECT EXISTS (SELECT 1 FROM schema.table)" over "SELECT count(*) > 0",
                             schema-qualify table names, and wrap aggregates with COALESCE(..., false).
                           minLength: 1
                           type: string
+                        statementTimeout:
+                          description: statementTimeout optionally overrides verify.statementTimeout
+                            for this assertion (1ms..24h).
+                          type: string
+                          x-kubernetes-validations:
+                          - message: statementTimeout must be between 1ms and 24h
+                            rule: duration(self) >= duration('1ms') && duration(self)
+                              <= duration('24h')
                       required:
                       - database
                       - name
@@ -515,6 +577,73 @@ spec:
                     default: true
                     description: enabled toggles verification checks.
                     type: boolean
+                  healthChecks:
+                    description: healthChecks configures optional built-in read-only
+                      PostgreSQL health presets.
+                    properties:
+                      dataChecksums:
+                        default: false
+                        description: dataChecksums fails verification if SHOW data_checksums
+                          does not return "on".
+                        type: boolean
+                      excludeDatabases:
+                        description: excludeDatabases lists database names to skip
+                          during cluster-wide presets such as invalidIndexes.
+                        items:
+                          maxLength: 256
+                          type: string
+                        maxItems: 128
+                        type: array
+                        x-kubernetes-validations:
+                        - message: excludeDatabases entries must be non-blank and
+                            free of control characters
+                          rule: self.all(s, size(s.trim()) > 0 && !s.matches(r'[\x00-\x1f\x7f]'))
+                      expectedExtensions:
+                        description: expectedExtensions verifies that required extensions
+                          are installed in target databases.
+                        items:
+                          description: ExpectedExtensionSpec verifies that required
+                            PostgreSQL extensions exist in a database.
+                          properties:
+                            database:
+                              description: database is the target database name to
+                                inspect.
+                              maxLength: 256
+                              minLength: 1
+                              type: string
+                              x-kubernetes-validations:
+                              - message: database must be non-blank and free of control
+                                  characters
+                                rule: size(self.trim()) > 0 && !self.matches(r'[\x00-\x1f\x7f]')
+                            names:
+                              description: names lists extension names that must exist
+                                in pg_extension.
+                              items:
+                                maxLength: 128
+                                type: string
+                              maxItems: 64
+                              minItems: 1
+                              type: array
+                              x-kubernetes-validations:
+                              - message: extension names must be non-blank and free
+                                  of control characters
+                                rule: self.all(s, size(s.trim()) > 0 && !s.matches(r'[\x00-\x1f\x7f]'))
+                          required:
+                          - database
+                          - names
+                          type: object
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - database
+                        x-kubernetes-list-type: map
+                      invalidIndexes:
+                        default: false
+                        description: |-
+                          invalidIndexes fails verification if any user-schema index has pg_index.indisvalid = false
+                          across non-template, non-excluded databases.
+                        type: boolean
+                    type: object
                   nodeSelector:
                     additionalProperties:
                       type: string
@@ -603,6 +732,37 @@ spec:
                     x-kubernetes-validations:
                     - message: rtoThreshold must be a positive duration
                       rule: duration(self) > duration('0s')
+                  schemaCheck:
+                    description: schemaCheck configures optional pg_dump --schema-only
+                      catalog verification.
+                    properties:
+                      enabled:
+                        default: false
+                        description: enabled toggles pg_dump --schema-only verification
+                          across non-template connectable databases.
+                        type: boolean
+                      excludeDatabases:
+                        description: excludeDatabases lists database names to skip
+                          during schema verification.
+                        items:
+                          maxLength: 256
+                          type: string
+                        maxItems: 128
+                        type: array
+                        x-kubernetes-validations:
+                        - message: excludeDatabases entries must be non-blank and
+                            free of control characters
+                          rule: self.all(s, size(s.trim()) > 0 && !s.matches(r'[\x00-\x1f\x7f]'))
+                    type: object
+                  statementTimeout:
+                    description: |-
+                      statementTimeout sets the default PostgreSQL statement_timeout for read-only SQL assertions
+                      and built-in health checks (defaults to 30s; must be between 1ms and 24h).
+                    type: string
+                    x-kubernetes-validations:
+                    - message: statementTimeout must be between 1ms and 24h
+                      rule: duration(self) >= duration('1ms') && duration(self) <=
+                        duration('24h')
                   tolerations:
                     description: |-
                       tolerations specifies scheduling tolerations for the verification Job pod.

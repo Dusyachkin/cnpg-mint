@@ -1,6 +1,11 @@
 package v1alpha1
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
 
 func TestRecoveryRunPhasePredicates(t *testing.T) {
 	tests := []struct {
@@ -95,4 +100,53 @@ func TestRecoveryRunPhasePredicates(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVerifySpecHelpers(t *testing.T) {
+	t.Run("GetStatementTimeout returns default 30s when unset or non-positive", func(t *testing.T) {
+		var unset VerifySpec
+		if got := unset.GetStatementTimeout(); got != DefaultStatementTimeout {
+			t.Fatalf("unset GetStatementTimeout() = %v, want %v", got, DefaultStatementTimeout)
+		}
+		zero := VerifySpec{StatementTimeout: &metav1.Duration{Duration: 0}}
+		if got := zero.GetStatementTimeout(); got != DefaultStatementTimeout {
+			t.Fatalf("zero GetStatementTimeout() = %v, want %v", got, DefaultStatementTimeout)
+		}
+		custom := VerifySpec{StatementTimeout: &metav1.Duration{Duration: 90 * time.Second}}
+		if got := custom.GetStatementTimeout(); got != 90*time.Second {
+			t.Fatalf("custom GetStatementTimeout() = %v, want 90s", got)
+		}
+	})
+
+	t.Run("SchemaCheckSpec.IsEnabled handles nil and boolean values", func(t *testing.T) {
+		var nilSpec *SchemaCheckSpec
+		if nilSpec.IsEnabled() {
+			t.Fatal("nil SchemaCheckSpec should not be enabled")
+		}
+		if (&SchemaCheckSpec{Enabled: false}).IsEnabled() {
+			t.Fatal("disabled SchemaCheckSpec should not be enabled")
+		}
+		if !(&SchemaCheckSpec{Enabled: true}).IsEnabled() {
+			t.Fatal("enabled SchemaCheckSpec should be enabled")
+		}
+	})
+
+	t.Run("HealthChecksSpec.IsEnabled handles nil and individual presets", func(t *testing.T) {
+		var nilSpec *HealthChecksSpec
+		if nilSpec.IsEnabled() {
+			t.Fatal("nil HealthChecksSpec should not be enabled")
+		}
+		if (&HealthChecksSpec{}).IsEnabled() {
+			t.Fatal("empty HealthChecksSpec should not be enabled")
+		}
+		if !(&HealthChecksSpec{InvalidIndexes: true}).IsEnabled() {
+			t.Fatal("InvalidIndexes should enable HealthChecksSpec")
+		}
+		if !(&HealthChecksSpec{DataChecksums: true}).IsEnabled() {
+			t.Fatal("DataChecksums should enable HealthChecksSpec")
+		}
+		if !(&HealthChecksSpec{ExpectedExtensions: []ExpectedExtensionSpec{{Database: "app", Names: []string{"pg_trgm"}}}}).IsEnabled() {
+			t.Fatal("ExpectedExtensions should enable HealthChecksSpec")
+		}
+	})
 }

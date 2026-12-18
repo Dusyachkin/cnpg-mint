@@ -65,6 +65,14 @@ metrics:
     # Fallback threshold in seconds used only when dynamic schedule metrics are unavailable (retained for backward compatibility).
     staleThresholdSeconds: 129600
     additionalRules: []
+  grafanaDashboard:
+    # Create a ConfigMap containing the pre-built cnpg-mint Grafana dashboard JSON.
+    enabled: false
+    namespace: ""
+    # Labels matched by Grafana sidecar dashboard discovery (e.g. kube-prometheus-stack).
+    labels:
+      grafana_dashboard: "1"
+    annotations: {}
 
 quarantineNetworkPolicies:
   # Enable opinionated default-deny quarantine NetworkPolicies isolating ephemeral

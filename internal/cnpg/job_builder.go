@@ -48,14 +48,32 @@ func BuildVerifyJob(
 		return nil, fmt.Errorf("workerImage must not be empty")
 	}
 
+	var assertions []v1alpha1.SQLAssertion
+	if len(policy.Spec.Verify.Assertions) > 0 {
+		assertions = make([]v1alpha1.SQLAssertion, len(policy.Spec.Verify.Assertions))
+		for i := range policy.Spec.Verify.Assertions {
+			policy.Spec.Verify.Assertions[i].DeepCopyInto(&assertions[i])
+		}
+	}
+
 	cfg := worker.Config{
 		Amcheck: worker.AmcheckConfig{
 			Mode:             policy.Spec.Verify.GetAmcheckMode(),
 			Jobs:             policy.Spec.Verify.GetAmcheckJobs(),
 			ExcludeDatabases: slices.Clone(policy.Spec.Verify.Amcheck.ExcludeDatabases),
+			IncludeSchemas:   slices.Clone(policy.Spec.Verify.Amcheck.IncludeSchemas),
+			ExcludeSchemas:   slices.Clone(policy.Spec.Verify.Amcheck.ExcludeSchemas),
+			IncludeTables:    slices.Clone(policy.Spec.Verify.Amcheck.IncludeTables),
+			ExcludeTables:    slices.Clone(policy.Spec.Verify.Amcheck.ExcludeTables),
 		},
-		Assertions:       slices.Clone(policy.Spec.Verify.Assertions),
-		StatementTimeout: worker.DefaultStatementTimeout.String(),
+		Assertions:       assertions,
+		StatementTimeout: policy.Spec.Verify.GetStatementTimeout().String(),
+	}
+	if policy.Spec.Verify.SchemaCheck.IsEnabled() {
+		cfg.SchemaCheck = policy.Spec.Verify.SchemaCheck.DeepCopy()
+	}
+	if policy.Spec.Verify.HealthChecks.IsEnabled() {
+		cfg.HealthChecks = policy.Spec.Verify.HealthChecks.DeepCopy()
 	}
 
 	cfgJSON, err := json.Marshal(cfg)

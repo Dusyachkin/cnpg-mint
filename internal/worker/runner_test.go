@@ -68,7 +68,7 @@ func TestRunner_AmcheckArgsAndModes(t *testing.T) {
 			name:         "mode btree with defaults",
 			amcheck:      AmcheckConfig{Mode: v1alpha1.AmcheckModeBtree},
 			expectCalled: true,
-			expectArgs:   []string{"--install-missing", "--all", "--jobs=2"},
+			expectArgs:   []string{amcheckInstallFlag, amcheckAllFlag, "--jobs=2"},
 		},
 		{
 			name: "mode heapallindexed with excludes",
@@ -79,8 +79,8 @@ func TestRunner_AmcheckArgsAndModes(t *testing.T) {
 			},
 			expectCalled: true,
 			expectArgs: []string{
-				"--install-missing",
-				"--all",
+				amcheckInstallFlag,
+				amcheckAllFlag,
 				"--jobs=4",
 				"--heapallindexed",
 				"--exclude-database=template0",
@@ -161,7 +161,7 @@ func TestRunner_AssertionPgErrorSanitization(t *testing.T) {
 			Assertions: []v1alpha1.SQLAssertion{
 				{
 					Name:     "users_not_empty",
-					Database: "app",
+					Database: testAppDB,
 					Query:    "SELECT count(*) > 0 FROM users",
 				},
 			},
@@ -337,7 +337,7 @@ func TestRunner_ExecutesAssertionsBeforeAmcheck(t *testing.T) {
 			Assertions: []v1alpha1.SQLAssertion{
 				{
 					Name:     "users_not_empty",
-					Database: "app",
+					Database: testAppDB,
 					Query:    "SELECT count(*) > 0 FROM users",
 				},
 			},
@@ -478,7 +478,9 @@ func TestRunner_WaitReadyPgErrorSanitization(t *testing.T) {
 
 func TestNewRunner_SetsDefaults(t *testing.T) {
 	r := NewRunner(Config{Amcheck: AmcheckConfig{Mode: v1alpha1.AmcheckModeBtree}})
-	if r.Exec == nil || r.Executor == nil || r.WaitReady == nil || r.BackupLabelReader == nil {
+	if r.Exec == nil || r.AmcheckExec == nil || r.Executor == nil || r.WaitReady == nil ||
+		r.BackupLabelReader == nil || r.ListDatabases == nil || r.DataChecksumsChecker == nil ||
+		r.InvalidIndexesChecker == nil || r.InstalledExtensionsChecker == nil || r.Logger == nil {
 		t.Fatalf("expected all default callbacks populated on NewRunner, got %+v", r)
 	}
 }
@@ -509,7 +511,7 @@ func TestRunner_PerAssertionResults(t *testing.T) {
 			statementTimeout: "10s",
 			assertions: []v1alpha1.SQLAssertion{
 				{Name: "orders_exist", Database: testAppDB, Query: "SELECT count(*) > 0 FROM orders"},
-				{Name: missingTableAssert, Database: "billing", Query: "SELECT true FROM secret_cards"},
+				{Name: missingTableAssert, Database: testBillingDB, Query: "SELECT true FROM secret_cards"},
 				{Name: rowContractAssert, Database: "analytics", Query: "SELECT false"},
 			},
 			errsByName: map[string]error{
@@ -523,7 +525,7 @@ func TestRunner_PerAssertionResults(t *testing.T) {
 			wantPassed: false,
 			wantResults: []v1alpha1.AssertionResult{
 				{Name: "orders_exist", Database: testAppDB, Passed: true},
-				{Name: missingTableAssert, Database: "billing", Passed: false, Message: "SQLSTATE 42P01"},
+				{Name: missingTableAssert, Database: testBillingDB, Passed: false, Message: testSQLState42P01},
 				{Name: rowContractAssert, Database: "analytics", Passed: false, Message: "assertion evaluated to false control-chars"},
 			},
 			wantMsgContains: []string{

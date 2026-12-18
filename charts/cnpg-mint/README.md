@@ -193,7 +193,7 @@ kubectl delete recoveryrun orders-db-pitr-forensics -n cnpg-mint-quarantine
 
 - **Native Kubernetes `Events`:** Emitted on `RecoveryPolicy` and `RecoveryRun` lifecycle transitions (`kubectl describe recoverypolicy`, `kubectl describe recoveryrun`).
 - **RPO source & idle database fallback:** `status.drill.rpoSource` (and `RecoveryPolicy.status.lastDrill.rpoSource`) records `Transaction` when derived from recovered WAL transaction logs, or `BaseBackup` when an idle database falls back to `backup_label.old`.
-- **Structured timings & per-assertion results:** `RecoveryRun.status.timings` reports `queueSeconds`, `restoreSeconds`, `verifySeconds`, `cleanupSeconds`, and `totalSeconds`; `status.drill.assertions` reports sanitized per-assertion `name`, `database`, `passed`, `durationMillis`, and `message` alongside `status.drill.amcheckDurationMillis`.
+- **Structured timings & per-check verification results:** `RecoveryRun.status.timings` reports `queueSeconds`, `restoreSeconds`, `verifySeconds`, `cleanupSeconds`, and `totalSeconds`; `status.drill` reports sanitized per-check `name`, `database`, `passed`, `durationMillis`, and `message` for `assertions` and opt-in `healthChecks` (`healthChecksPassed`), alongside `amcheckDurationMillis`, `schemaCheckPassed`, and `schemaCheckDurationMillis`.
 - **Dynamic schedule SLA metrics:** In addition to `cnpg_mint_drill_*` and `cnpg_mint_runs_total`, the controller exports `cnpg_mint_policy_expected_interval_seconds`, `cnpg_mint_policy_next_schedule_timestamp_seconds`, and `cnpg_mint_policy_next_due_timestamp_seconds` so `CnpgMintDrillStale` adapts automatically to daily, weekly, or monthly cron schedules using `metrics.prometheusRule.staleGraceSeconds`.
 
 ## In-Cluster HTTP S3 (`ObjectStore`)
@@ -317,6 +317,10 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 | `metrics.prometheusRule.staleGraceSeconds` | Grace period in seconds after a policy's next due cron slot (`cnpg_mint_policy_next_due_timestamp_seconds`) before `CnpgMintDrillStale` fires | `43200` |
 | `metrics.prometheusRule.staleThresholdSeconds` | Fallback age threshold in seconds for `CnpgMintDrillStale` when dynamic schedule metrics are unavailable | `129600` |
 | `metrics.prometheusRule.additionalRules` | Extra alerting/recording rules appended to the `PrometheusRule` group | `[]` |
+| `metrics.grafanaDashboard.enabled` | Create a ConfigMap containing the pre-built `cnpg-mint` Grafana dashboard JSON (requires `metrics.enabled: true`) | `false` |
+| `metrics.grafanaDashboard.namespace` | Optional namespace for the Grafana dashboard ConfigMap | `""` |
+| `metrics.grafanaDashboard.labels` | Labels applied to the Grafana dashboard ConfigMap (default enables `kube-prometheus-stack` sidecar discovery) | `{"grafana_dashboard": "1"}` |
+| `metrics.grafanaDashboard.annotations` | Optional annotations on the Grafana dashboard ConfigMap (e.g. `grafana_folder`) | `{}` |
 
 ### Quarantine NetworkPolicies
 
