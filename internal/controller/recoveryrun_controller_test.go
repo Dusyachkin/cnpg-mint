@@ -3531,6 +3531,122 @@ var _ = Describe("RecoveryRun Controller", func() {
 		Expect(evs).To(HaveLen(1))
 		Expect(evs[0]).To(ContainSubstring("Warning DrillFailed " + recoveryTimeoutMsg))
 	})
+
+	It("persists schemaCheck and healthChecks worker outcomes into RecoveryRun.status.drill", func() {
+		ns := createTestNamespace("run-schema-health-status")
+		policy := newTestPolicy(ns, "deep-verify-db", "0 3 * * *")
+		policy.Spec.Verify.Enabled = new(true)
+		policy.Spec.Verify.SchemaCheck = &v1alpha1.SchemaCheckSpec{Enabled: true}
+		policy.Spec.Verify.HealthChecks = &v1alpha1.HealthChecksSpec{
+			DataChecksums:  true,
+			InvalidIndexes: true,
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+
+		startTime := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+		run := &v1alpha1.RecoveryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "deep-verify-run",
+				Namespace:  ns,
+				Finalizers: []string{naming.FinalizerName},
+			},
+			Spec: v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+
+		clusterName := naming.ClusterName(policy.Name, run.Name)
+		jobName := naming.VerifyJobName(clusterName)
+		run.Status.Phase = v1alpha1.RecoveryRunPhaseVerifying
+		run.Status.ClusterName = clusterName
+		run.Status.RecoveryStartedAt = &metav1.Time{Time: startTime}
+		run.Status.RecoveryCompletedAt = &metav1.Time{Time: startTime.Add(60 * time.Second)}
+		run.Status.VerifyStartedAt = &metav1.Time{Time: startTime.Add(60 * time.Second)}
+		run.Status.PhaseStartedAt = &metav1.Time{Time: startTime.Add(60 * time.Second)}
+		run.Status.Drill = &v1alpha1.DrillStatus{RTOSeconds: new(int64(60))}
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+		job, err := cnpg.BuildVerifyJob(policy, run, clusterName, jobName, testWorkerImage)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Create(ctx, job)).To(Succeed())
+
+		workerPayload, err := json.Marshal(worker.Result{
+			Passed:                    true,
+			AmcheckPassed:             true,
+			AmcheckDurationMillis:     new(int64(520)),
+			SchemaCheckPassed:         new(true),
+			SchemaCheckDurationMillis: new(int64(310)),
+			HealthChecksPassed:        new(true),
+			HealthChecks: []v1alpha1.AssertionResult{
+				{Name: "data-checksums", Database: postgresContainer, Passed: true, DurationMillis: 8},
+				{Name: "invalid-indexes", Database: "*", Passed: true, DurationMillis: 24},
+			},
+			AssertionsPassed: true,
+			Message:          "verification passed",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		verifyPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      jobName + "-pod",
+				Namespace: ns,
+				Labels: map[string]string{
+					jobNameLabel:     jobName,
+					naming.LabelRun:  run.Name,
+					naming.LabelRole: verifyContainerName,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers:    []corev1.Container{{Name: verifyContainerName, Image: testWorkerImage}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, verifyPod)).To(Succeed())
+		verifyPod.Status.Phase = corev1.PodSucceeded
+		verifyPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: verifyContainerName,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 0,
+						Message:  string(workerPayload),
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, verifyPod)).To(Succeed())
+
+		job.Status.Succeeded = 1
+		Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+
+		now := startTime.Add(90 * time.Second)
+		reconciler := &RecoveryRunReconciler{
+			Client:        k8sClient,
+			APIReader:     k8sClient,
+			Scheme:        k8sClient.Scheme(),
+			MaxConcurrent: 1,
+			Clock:         func() time.Time { return now },
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: run.Name}}
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, run)).To(Succeed())
+		Expect(run.Status.Phase).To(Equal(v1alpha1.RecoveryRunPhaseCleaningUp))
+		Expect(run.Status.TerminalPhase).To(Equal(v1alpha1.RecoveryRunPhaseSucceeded))
+		Expect(run.Status.Drill).NotTo(BeNil())
+		Expect(run.Status.Drill.Passed).To(BeTrue())
+		Expect(run.Status.Drill.SchemaCheckPassed).NotTo(BeNil())
+		Expect(*run.Status.Drill.SchemaCheckPassed).To(BeTrue())
+		Expect(run.Status.Drill.SchemaCheckDurationMillis).NotTo(BeNil())
+		Expect(*run.Status.Drill.SchemaCheckDurationMillis).To(Equal(int64(310)))
+		Expect(run.Status.Drill.HealthChecksPassed).NotTo(BeNil())
+		Expect(*run.Status.Drill.HealthChecksPassed).To(BeTrue())
+		Expect(run.Status.Drill.HealthChecks).To(HaveLen(2))
+		Expect(run.Status.Drill.HealthChecks[0].Name).To(Equal("data-checksums"))
+		Expect(run.Status.Drill.HealthChecks[1].Name).To(Equal("invalid-indexes"))
+	})
 })
 
 func markVerifyJobSucceeded(ns, jobName, runName string, job *batchv1.Job) {
