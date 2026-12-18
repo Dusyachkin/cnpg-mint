@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
+> [!IMPORTANT]
+> **Upgrade Notes (`v0.2.0` -> `v0.2.1`)**
+> - Apply the updated CRDs with Server-Side Apply before upgrading the Helm release:
+>   ```bash
+>   helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.1 \
+>     | kubectl apply --server-side --force-conflicts -f -
+>   ```
+> - All existing `v0.2.0` `RecoveryPolicy` and `RecoveryRun` resources remain 100% backward-compatible. New verification checks (`schemaCheck`, `healthChecks`, `amcheck` schema/table filters) and the Helm Grafana dashboard (`metrics.grafanaDashboard.enabled`) are opt-in and disabled by default.
+
+### Added
+
+- Configurable `spec.verify.statementTimeout` (`1ms..24h`, default `30s`) and optional per-assertion `spec.verify.assertions[].statementTimeout` override with CEL validation and fail-closed enforcement across all SQL verification stages.
+- Scale-ready `pg_amcheck` schema and table filters (`includeSchemas`, `excludeSchemas`, `includeTables`, `excludeTables`) with bounded CEL validation (`maxItems`, `maxLength`, non-blank, control-character rejection) and sanitized relation failure diagnostics (`btree index`, `gin index`, `heap table` headers extracted from bounded `64 KiB` output).
+- Optional `pg_dump --schema-only` catalog verification (`spec.verify.schemaCheck`) across non-template connectable databases with libpq conninfo escaping (`--dbname=dbname='...'`), `Stdout = io.Discard`, and `/usr/bin/pg_dump` shipped in the shell-less `FROM scratch` `cnpg-mint-worker` image (`zlib`, `lz4-libs`, `zstd-libs`).
+- Opt-in built-in read-only PostgreSQL health presets (`spec.verify.healthChecks`: `dataChecksums`, `invalidIndexes`, `expectedExtensions`) executed in `BEGIN TRANSACTION READ ONLY` prior to `pg_amcheck --install-missing`, persisted in `RecoveryRun.status.drill` (`healthChecksPassed`, `healthChecks[]`, `schemaCheckPassed`, `schemaCheckDurationMillis`).
+- Structured JSON `log/slog` stdout logging in `cnpg-mint-worker` covering every verification stage with durations, SQLSTATEs, and sanitized relation names (never raw row values or Postgres `DETAIL`).
+- Pre-built Grafana dashboard ([examples/monitoring/grafana-dashboard.json](examples/monitoring/grafana-dashboard.json)) and opt-in Helm `ConfigMap` (`metrics.grafanaDashboard.enabled`, default `grafana_dashboard: "1"` sidecar label) synced via `make helm-sync-dashboard`.
+
+### Security
+
+- Extended `stripSensitiveLines` in `cnpg-mint-worker` to strip PostgreSQL 12+ client-prefixed `detail:`, `hint:`, and `context:` lines (e.g. `pg_dump: detail:`, `pg_amcheck: detail:`) and bounded `DefaultExec` stderr capture to `64 KiB`.
+- Balanced `/dev/termination-log` (`<= 3500` bytes) packing so passed `healthChecks` never starve failed `assertions` or wipe the top-level diagnostic message.
+
 ## [0.2.0] - 2026-12-17
 
 > [!IMPORTANT]
@@ -142,7 +167,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial release of `cnpg-mint` and `cnpg-mint-worker`: `RecoveryPolicy` and `RecoveryRun` CRDs (`v1alpha1`), CloudNativePG `barmanObjectStore` and CNPG-I plugin recovery in quarantine, `pg_amcheck` + fail-closed read-only SQL assertions, RTO/RPO measurement, Prometheus collector, Reaper, quarantine `NetworkPolicy` bundle, and OCI Helm chart with SLSA provenance attestations.
 
-[Unreleased]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.3...v0.1.4

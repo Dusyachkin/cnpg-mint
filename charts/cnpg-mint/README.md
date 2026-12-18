@@ -42,11 +42,16 @@ helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
 Helm installs manifests from `crds/` only on initial `helm install` and **does not** upgrade or patch existing CustomResourceDefinitions during `helm upgrade`. Before running `helm upgrade` to a newer `v1alpha1` release, apply the updated CRDs with Server-Side Apply:
 
 ```bash
-helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.0 \
+helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.1 \
   | kubectl apply --server-side --force-conflicts -f -
 ```
 
 > **Note:** `--force-conflicts` transfers field ownership cleanly if the CRDs were previously installed with client-side `helm install` or `kubectl apply`. If you deploy via ArgoCD, add `ServerSideApply=true` to `spec.syncPolicy.syncOptions` so ArgoCD applies `crds/` updates during sync without hitting the 262 KiB `last-applied-configuration` annotation limit.
+
+### Upgrading from `v0.2.0`
+
+1. **Apply updated CRDs first** (adds `spec.verify.statementTimeout`, `assertions[].statementTimeout`, `amcheck` schema/table filters, opt-in `schemaCheck` and `healthChecks`, and `status.drill.{schemaCheck*,healthChecks*}`). All existing `v0.2.0` resources remain backward-compatible.
+2. **Optional Grafana dashboard:** Enable `metrics.grafanaDashboard.enabled: true` (requires `metrics.enabled: true`) to deploy the pre-built dashboard ConfigMap with `grafana_dashboard: "1"` sidecar discovery labels.
 
 ### Upgrading from `v0.1.5`
 
@@ -104,7 +109,7 @@ spec:
   sources:
     - repoURL: ghcr.io/dusyachkin/charts
       chart: cnpg-mint
-      targetRevision: 0.2.0 # Pin to the target chart version
+      targetRevision: 0.2.1 # Pin to the target chart version
       helm:
         releaseName: cnpg-mint
         valueFiles:
