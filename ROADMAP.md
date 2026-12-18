@@ -17,15 +17,15 @@
 - [x] On-demand forensics & PITR overrides in `RecoveryRun` (`recoveryTarget`, `keepClusterFor`, `skipVerify`) with SLA metric isolation
 - [x] Base-backup RPO fallback (`backup_label.old`, `rpoSource`) for idle databases and dynamic cron schedule SLA metrics (`expected_interval`, `next_schedule`, `next_due`)
 - [x] Kubernetes `Events` emitted for `RecoveryPolicy` and `RecoveryRun` lifecycle transitions, plus structured phase timings and per-assertion status breakdown
-- [ ] Optional `pg_dump --schema-only` catalog verification and `pg_amcheck` schema/table filters (`includeSchemas`, `includeTables`, `excludeTables`) for multi-TB databases
+- [x] Optional `pg_dump --schema-only` catalog verification and `pg_amcheck` schema/table filters (`includeSchemas`, `includeTables`, `excludeTables`) for multi-TB databases
 - [ ] Hybrid CSI `VolumeSnapshot` + WAL recovery source and `pgBackRest` CNPG-I examples
 - [ ] Kind E2E DR drill test suite (CloudNativePG + object storage)
-- [ ] Configurable `verify.statementTimeout` for read-only SQL assertions
-- [ ] Sanitized `pg_amcheck` object/relation diagnostics and worker stdout logs
+- [x] Configurable `verify.statementTimeout` for read-only SQL assertions
+- [x] Sanitized `pg_amcheck` object/relation diagnostics and worker stdout logs
 - [ ] OpenShift `restricted-v2` arbitrary UID compatibility
-- [ ] Built-in DB health presets (`indisvalid`, `data_checksums`, expected extensions)
+- [x] Built-in DB health presets (`indisvalid`, `data_checksums`, expected extensions)
 - [ ] Rolling PITR recovery target options (rolling time offsets and older backup IDs)
-- [ ] Pre-built Grafana dashboard JSON alongside `PrometheusRule` alerts
+- [x] Pre-built Grafana dashboard JSON alongside `PrometheusRule` alerts
 
 ## `v0.3` — Compliance, Audit Evidence & `v1beta1`
 

@@ -2,8 +2,10 @@ package chart_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -648,4 +650,84 @@ func assertNoDataOrEventClusterRole(t *testing.T, raw unstructured.Unstructured)
 			t.Errorf("ClusterRole %s must not grant permissions on secrets or events: %+v", cr.Name, rule)
 		}
 	}
+}
+
+func TestHelmChart_GrafanaDashboard(t *testing.T) {
+	t.Run("dashboard JSON is valid and synced between examples and chart", func(t *testing.T) {
+		exampleBytes, err := os.ReadFile(filepath.Join("..", "..", "examples", "monitoring", "grafana-dashboard.json"))
+		if err != nil {
+			t.Fatalf("read example dashboard: %v", err)
+		}
+		chartBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "cnpg-mint", "dashboards", "cnpg-mint.json"))
+		if err != nil {
+			t.Fatalf("read chart dashboard: %v", err)
+		}
+		if !bytes.Equal(exampleBytes, chartBytes) {
+			t.Fatalf("examples/monitoring/grafana-dashboard.json and charts/cnpg-mint/dashboards/cnpg-mint.json differ")
+		}
+
+		var parsed map[string]any
+		if err := json.Unmarshal(exampleBytes, &parsed); err != nil {
+			t.Fatalf("dashboard JSON is invalid: %v", err)
+		}
+		if parsed["uid"] != "cnpg-mint-dr-overview" {
+			t.Errorf("dashboard uid = %v, want cnpg-mint-dr-overview", parsed["uid"])
+		}
+	})
+
+	t.Run("disabled by default", func(t *testing.T) {
+		rendered := renderChart(t)
+		for _, raw := range decodeManifests(t, rendered) {
+			if raw.GetKind() == "ConfigMap" && strings.HasSuffix(raw.GetName(), "-grafana-dashboard") {
+				t.Fatalf("expected grafana dashboard ConfigMap not to be rendered by default")
+			}
+		}
+	})
+
+	t.Run("renders ConfigMap with sidecar labels, custom namespace, and valid JSON", func(t *testing.T) {
+		rendered := renderChart(t,
+			helmSetFlag, "metrics.grafanaDashboard.enabled=true",
+			helmSetFlag, "metrics.grafanaDashboard.namespace=monitoring",
+			helmSetFlag, "metrics.grafanaDashboard.annotations.grafana_folder=Database",
+		)
+		cm := requireGrafanaDashboardConfigMap(t, rendered)
+		if cm.Namespace != "monitoring" {
+			t.Errorf("ConfigMap.Namespace = %q, want monitoring", cm.Namespace)
+		}
+		if cm.Labels["grafana_dashboard"] != "1" {
+			t.Errorf("ConfigMap.Labels[grafana_dashboard] = %q, want 1", cm.Labels["grafana_dashboard"])
+		}
+		if cm.Annotations["grafana_folder"] != "Database" {
+			t.Errorf("ConfigMap.Annotations[grafana_folder] = %q, want Database", cm.Annotations["grafana_folder"])
+		}
+		payload, ok := cm.Data["cnpg-mint-dr-overview.json"]
+		if !ok || payload == "" {
+			t.Fatal("expected cnpg-mint-dr-overview.json key in ConfigMap data")
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
+			t.Fatalf("rendered ConfigMap dashboard JSON is invalid: %v", err)
+		}
+	})
+}
+
+func requireGrafanaDashboardConfigMap(t *testing.T, rendered string) corev1.ConfigMap {
+	t.Helper()
+
+	for _, raw := range decodeManifests(t, rendered) {
+		if raw.GetKind() != "ConfigMap" || !strings.HasSuffix(raw.GetName(), "-grafana-dashboard") {
+			continue
+		}
+		data, err := raw.MarshalJSON()
+		if err != nil {
+			t.Fatalf("marshal ConfigMap: %v", err)
+		}
+		var cm corev1.ConfigMap
+		if err := yaml.Unmarshal(data, &cm); err != nil {
+			t.Fatalf("unmarshal ConfigMap: %v", err)
+		}
+		return cm
+	}
+	t.Fatal("expected grafana dashboard ConfigMap to be rendered")
+	return corev1.ConfigMap{}
 }

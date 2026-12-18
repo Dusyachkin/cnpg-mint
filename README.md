@@ -55,8 +55,11 @@ Instead of brittle ad-hoc cron scripts, **cnpg-mint** turns DR drills into a dec
 - **On-demand forensics & PITR** via immutable `RecoveryRun` overrides (`recoveryTarget`, `keepClusterFor`, `skipVerify`) automatically isolated from `RecoveryPolicy.status.lastDrill` and Prometheus SLA metrics.
 - **CNPG-I plugin recovery** supporting `barman-cloud.cloudnative-pg.io` (`ObjectStore`) and generic CNPG external cluster plugins.
 - **Automated verification worker (`cnpg-mint-worker`)**:
-  - Structural B-tree / heap integrity checks via `pg_amcheck --install-missing`.
-  - Fail-closed read-only SQL assertions (`BEGIN TRANSACTION READ ONLY`, strictly expecting 1 row × 1 boolean column = `true`) with per-assertion outcomes and timings (`status.drill.assertions`) without leaking row data into Kubernetes status.
+  - Structural B-tree / heap integrity checks via `pg_amcheck --install-missing` with optional schema/table filters (`includeSchemas`, `excludeSchemas`, `includeTables`, `excludeTables`) and sanitized failing relation diagnostics.
+  - Optional `pg_dump --schema-only` catalog verification (`spec.verify.schemaCheck`) across non-template databases.
+  - Opt-in built-in read-only DB health presets (`spec.verify.healthChecks`: `invalidIndexes`, `dataChecksums`, `expectedExtensions`).
+  - Fail-closed read-only SQL assertions (`BEGIN TRANSACTION READ ONLY`, strictly expecting 1 row × 1 boolean column = `true`) with configurable policy and per-assertion `statementTimeout` (`30s` default) and per-assertion outcomes/timings (`status.drill.assertions`) without leaking row data into Kubernetes status.
+  - Structured JSON stdout logs for every verification stage (zero PII or Postgres `DETAIL`).
 - **Measured RTO & technical RPO** extracted from PostgreSQL recovery logs (`rpoSource: Transaction`, with automatic `BaseBackup` fallback via `backup_label.old` for idle databases), evaluated against configurable `rtoThreshold` and `rpoThreshold`.
 - **Serialized queue & Reaper**: prevents resource storms across many databases via `--max-concurrent`, enforces queue/recovery/verify/total timeouts, and garbage-collects orphaned clusters/jobs.
 - **Defense-in-depth security**:
@@ -183,8 +186,8 @@ kubectl apply -f policy.yaml
 ```
 
 > [!TIP]
-> **Writing fast, reliable SQL assertions:** Each assertion runs in a separate `READ ONLY` transaction as `postgres` with a `30s` `statement_timeout` against a cold post-recovery cache and must return **1 row × 1 non-null `boolean` = `true`**:
-> - Prefer `SELECT EXISTS (SELECT 1 FROM schema.table)` over `SELECT count(*) > 0` (avoids full table scans that can hit the 30s timeout on large tables).
+> **Writing fast, reliable SQL assertions:** Each assertion runs in a separate `READ ONLY` transaction as `postgres` with `spec.verify.statementTimeout` (`30s` default, overridable per assertion via `assertions[].statementTimeout`) against a cold post-recovery cache and must return **1 row × 1 non-null `boolean` = `true`**:
+> - Prefer `SELECT EXISTS (SELECT 1 FROM schema.table)` over `SELECT count(*) > 0` (avoids full table scans that can hit the timeout on large tables).
 > - Always schema-qualify table names (`public.orders`, `app.users`) rather than relying on `search_path`.
 > - Wrap nullable expressions/aggregates with `COALESCE(..., false)` (`NULL` fails closed).
 > - Use `rpoThreshold` / `requireRPO` for backup freshness instead of unindexed `MAX(created_at)` scans.
@@ -250,7 +253,7 @@ Each `RecoveryPolicy` and `RecoveryRun` exposes structured diagnostic metadata a
 
 - **RPO source (`status.drill.rpoSource`):** Reports `Transaction` when technical RPO was derived from a recovered WAL transaction timestamp, or `BaseBackup` when an idle database had no post-backup WAL transactions and RPO fell back to `START WAL LOCATION` / `START TIME` in `backup_label.old`.
 - **Phase timings (`status.timings`):** Records `queueSeconds`, `restoreSeconds`, `verifySeconds`, `cleanupSeconds`, and `totalSeconds` (active execution time excluding queue wait).
-- **Per-assertion outcomes (`status.drill.assertions`):** Lists sanitized `name`, `database`, `passed`, `durationMillis`, and `message` (SQLSTATE or contract error, never raw row values or PostgreSQL `DETAIL`), alongside `status.drill.amcheckDurationMillis`.
+- **Per-check verification outcomes (`status.drill`):** Lists sanitized `name`, `database`, `passed`, `durationMillis`, and `message` (SQLSTATE or contract error, never raw row values or PostgreSQL `DETAIL`) for both `status.drill.assertions` and built-in `status.drill.healthChecks` (`healthChecksPassed`), alongside `amcheckDurationMillis`, `schemaCheckPassed`, and `schemaCheckDurationMillis`.
 
 ### Prometheus metrics & alerting
 
@@ -271,7 +274,7 @@ Each `RecoveryPolicy` and `RecoveryRun` exposes structured diagnostic metadata a
 > [!NOTE]
 > For idle databases with no post-backup WAL transactions, `cnpg-mint` automatically falls back to the base backup timestamp in `backup_label.old` (`rpoSource: BaseBackup`). When recovery logs are read cleanly and neither a transaction timestamp nor `backup_label.old` timestamp is present, the operator skips the RPO threshold check and omits `cnpg_mint_drill_rpo_seconds` unless `spec.verify.requireRPO: true` is set. Log-read errors fail closed whenever `rpoThreshold` or `requireRPO` is configured.
 
-A ready-to-use Prometheus Operator `PrometheusRule` example (alerting on failed drills, dynamically overdue scheduled drills via `cnpg_mint_policy_next_due_timestamp_seconds` + `staleGraceSeconds`, repeated run failures, and invalid cron schedules) is provided in [examples/monitoring/prometheusrule.yaml](examples/monitoring/prometheusrule.yaml):
+A ready-to-use Prometheus Operator `PrometheusRule` example (alerting on failed drills, dynamically overdue scheduled drills via `cnpg_mint_policy_next_due_timestamp_seconds` + `staleGraceSeconds`, repeated run failures, and invalid cron schedules) is provided in [examples/monitoring/prometheusrule.yaml](examples/monitoring/prometheusrule.yaml), alongside a pre-built Grafana dashboard in [examples/monitoring/grafana-dashboard.json](examples/monitoring/grafana-dashboard.json) (also installable via Helm with `--set metrics.grafanaDashboard.enabled=true`):
 
 ```bash
 kubectl apply -f examples/monitoring/prometheusrule.yaml
@@ -289,7 +292,7 @@ kubectl apply -f examples/monitoring/prometheusrule.yaml
 ```bash
 make test             # Run unit and envtest integration tests
 make lint             # Run golangci-lint
-make helm-lint        # Sync CRDs into Helm chart and run helm lint
+make helm-lint        # Sync CRDs and Grafana dashboard into Helm chart and run helm lint
 make build-installer  # Render dist/install.yaml locally
 ```
 
