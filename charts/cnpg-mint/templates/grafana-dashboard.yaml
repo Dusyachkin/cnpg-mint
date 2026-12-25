@@ -1,4 +1,14 @@
 {{- if and .Values.metrics.enabled .Values.metrics.grafanaDashboard.enabled }}
+{{- $grace := int64 .Values.metrics.prometheusRule.staleGraceSeconds }}
+{{- $graceLabel := printf "%ds" $grace }}
+{{- if and (gt $grace 0) (eq (mod $grace 3600) 0) }}
+{{- $graceLabel = printf "%dh" (div $grace 3600) }}
+{{- else if and (gt $grace 0) (eq (mod $grace 60) 0) }}
+{{- $graceLabel = printf "%dm" (div $grace 60) }}
+{{- end }}
+{{- $dashboard := .Files.Get "dashboards/cnpg-mint.json" }}
+{{- $dashboard = replace ") > 43200)" (printf ") > %d)" $grace) $dashboard }}
+{{- $dashboard = replace "Overdue Drills (>12h)" (printf "Overdue Drills (>%s)" $graceLabel) $dashboard }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -15,5 +25,5 @@ metadata:
   {{- end }}
 data:
   cnpg-mint-dr-overview.json: |-
-    {{- .Files.Get "dashboards/cnpg-mint.json" | nindent 4 }}
+    {{- $dashboard | nindent 4 }}
 {{- end }}
