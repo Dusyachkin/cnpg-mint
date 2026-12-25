@@ -46,7 +46,7 @@ helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.1 \
   | kubectl apply --server-side --force-conflicts -f -
 ```
 
-> **Note:** `--force-conflicts` transfers field ownership cleanly if the CRDs were previously installed with client-side `helm install` or `kubectl apply`. If you deploy via ArgoCD, add `ServerSideApply=true` to `spec.syncPolicy.syncOptions` so ArgoCD applies `crds/` updates during sync without hitting the 262 KiB `last-applied-configuration` annotation limit.
+> **Note:** `--force-conflicts` transfers field ownership cleanly if the CRDs were previously installed with client-side `helm install` or `kubectl apply`. If you deploy via ArgoCD, add `ServerSideApply=true` to `spec.syncPolicy.syncOptions` so ArgoCD applies `crds/` updates during sync without hitting the 262 KiB `last-applied-configuration` annotation limit. In a single multi-source ArgoCD `Application` that manages both the chart and `RecoveryPolicy` manifests, do **not** bump the chart version to a release with new CRD fields and use those fields in `RecoveryPolicy` in the same commit — ArgoCD validates manifests against the cluster's current CRD schema before applying updates (failing with `ComparisonError: field not declared in schema`). Either use a two-step commit (bump the chart and sync first, then enable the new fields) or pre-apply the updated CRDs with `kubectl apply --server-side` beforehand.
 
 ### Upgrading from `v0.2.0`
 
@@ -128,6 +128,8 @@ spec:
       - CreateNamespace=true
       - ServerSideApply=true
 ```
+
+> **Note:** If this multi-source `Application` also manages `RecoveryPolicy` manifests alongside the chart, do not bump `targetRevision` to a release with new CRD fields and adopt those fields in the same commit — use a two-step commit (bump and sync the chart first, then add the new fields) or pre-apply the updated CRDs with `kubectl apply --server-side` beforehand.
 
 ## Quick Start
 
@@ -319,7 +321,7 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 | `metrics.prometheusRule.enabled` | Create Prometheus Operator `PrometheusRule` | `false` |
 | `metrics.prometheusRule.namespace` | Optional namespace for `PrometheusRule` | `""` |
 | `metrics.prometheusRule.additionalLabels` | Extra labels for `PrometheusRule` discovery | `{}` |
-| `metrics.prometheusRule.staleGraceSeconds` | Grace period in seconds after a policy's next due cron slot (`cnpg_mint_policy_next_due_timestamp_seconds`) before `CnpgMintDrillStale` fires | `43200` |
+| `metrics.prometheusRule.staleGraceSeconds` | Grace period in seconds after a policy's next due cron slot (`cnpg_mint_policy_next_due_timestamp_seconds`) before `CnpgMintDrillStale` fires (also used as the threshold in the Grafana dashboard's `Overdue Drills` panel) | `43200` |
 | `metrics.prometheusRule.staleThresholdSeconds` | Fallback age threshold in seconds for `CnpgMintDrillStale` when dynamic schedule metrics are unavailable | `129600` |
 | `metrics.prometheusRule.additionalRules` | Extra alerting/recording rules appended to the `PrometheusRule` group | `[]` |
 | `metrics.grafanaDashboard.enabled` | Create a ConfigMap containing the pre-built `cnpg-mint` Grafana dashboard JSON (requires `metrics.enabled: true`) | `false` |
