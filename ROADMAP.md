@@ -19,10 +19,10 @@
 - [x] Kubernetes `Events` emitted for `RecoveryPolicy` and `RecoveryRun` lifecycle transitions, plus structured phase timings and per-assertion status breakdown
 - [x] Optional `pg_dump --schema-only` catalog verification and `pg_amcheck` schema/table filters (`includeSchemas`, `includeTables`, `excludeTables`) for multi-TB databases
 - [ ] Hybrid CSI `VolumeSnapshot` + WAL recovery source and `pgBackRest` CNPG-I examples
-- [ ] Kind E2E DR drill test suite (CloudNativePG + object storage)
+- [x] Kind E2E DR drill test suite (CloudNativePG + object storage)
 - [x] Configurable `verify.statementTimeout` for read-only SQL assertions
 - [x] Sanitized `pg_amcheck` object/relation diagnostics and worker stdout logs
-- [ ] OpenShift `restricted-v2` arbitrary UID compatibility
+- [x] OpenShift `restricted-v2` arbitrary UID compatibility
 - [x] Built-in DB health presets (`indisvalid`, `data_checksums`, expected extensions)
 - [ ] Rolling PITR recovery target options (rolling time offsets and older backup IDs)
 - [x] Pre-built Grafana dashboard JSON alongside `PrometheusRule` alerts

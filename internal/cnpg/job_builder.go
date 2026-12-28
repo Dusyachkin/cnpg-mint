@@ -18,7 +18,6 @@ import (
 )
 
 const (
-	verifyWorkerUID      = int64(65532)
 	verifyRoleLabelValue = "verify"
 	verifyContainerName  = "verify"
 	tmpVolumeName        = "tmp"
@@ -117,11 +116,12 @@ func BuildVerifyJob(
 					AutomountServiceAccountToken: new(false),
 					NodeSelector:                 nodeSelector,
 					Tolerations:                  tolerations,
+					// Omit fixed RunAsUser/RunAsGroup/FSGroup: Dockerfile.worker sets numeric
+					// USER 65532:65532 for Kubernetes PSS restricted, while leaving UID/GID unset
+					// in PodSpec allows OpenShift restricted-v2 SCC (MustRunAsRange) to assign
+					// namespace-scoped arbitrary UIDs.
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot: new(true),
-						RunAsUser:    new(verifyWorkerUID),
-						RunAsGroup:   new(verifyWorkerUID),
-						FSGroup:      new(verifyWorkerUID),
 						SeccompProfile: &corev1.SeccompProfile{
 							Type: corev1.SeccompProfileTypeRuntimeDefault,
 						},

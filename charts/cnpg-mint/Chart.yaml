@@ -2,8 +2,8 @@ apiVersion: v2
 name: cnpg-mint
 description: Automated disaster recovery verification operator for CloudNativePG
 type: application
-version: 0.2.1
-appVersion: "v0.2.1"
+version: 0.2.2
+appVersion: "v0.2.2"
 kubeVersion: ">=1.28.0-0"
 icon: https://raw.githubusercontent.com/Dusyachkin/cnpg-mint/main/assets/icon.svg
 home: https://github.com/Dusyachkin/cnpg-mint
@@ -40,9 +40,9 @@ annotations:
   artifacthub.io/containsSecurityUpdates: "false"
   artifacthub.io/images: |
     - name: cnpg-mint
-      image: ghcr.io/dusyachkin/cnpg-mint:v0.2.1
+      image: ghcr.io/dusyachkin/cnpg-mint:v0.2.2
     - name: cnpg-mint-worker
-      image: ghcr.io/dusyachkin/cnpg-mint-worker:v0.2.1
+      image: ghcr.io/dusyachkin/cnpg-mint-worker:v0.2.2
   artifacthub.io/links: |
     - name: Documentation
       url: https://github.com/Dusyachkin/cnpg-mint#readme
@@ -52,10 +52,8 @@ annotations:
       url: https://github.com/Dusyachkin/cnpg-mint/blob/main/SECURITY.md
   artifacthub.io/changes: |
     - kind: added
-      description: Added configurable verify.statementTimeout (policy and per-assertion), pg_amcheck schema/table filters, and sanitized relation failure diagnostics
+      description: Added OpenShift restricted-v2 arbitrary UID compatibility and configurable quarantineNetworkPolicies.dnsPorts (supporting port 5353 for openshift-dns)
     - kind: added
-      description: Added opt-in pg_dump --schema-only catalog verification (spec.verify.schemaCheck) and built-in read-only DB health presets (invalidIndexes, dataChecksums, expectedExtensions)
-    - kind: added
-      description: Added structured JSON stdout logging in cnpg-mint-worker and a pre-built Grafana dashboard ConfigMap (metrics.grafanaDashboard.enabled)
-    - kind: security
-      description: Hardened worker output sanitization against PostgreSQL 12+ client-prefixed detail/hint lines, bounded stderr capture, and escaped pg_dump libpq conninfo database names
+      description: Added two-tier Kind E2E test suites (fast PR worker verification + arbitrary UID checks and full CloudNativePG + barman-cloud + S3 DR drill validation)
+    - kind: fixed
+      description: Templated metrics.prometheusRule.staleGraceSeconds into the Helm Grafana dashboard ConfigMap Overdue Drills panel threshold

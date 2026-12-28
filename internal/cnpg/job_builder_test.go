@@ -107,14 +107,14 @@ func assertVerifyJobSecurityContext(t *testing.T, podSpec corev1.PodSpec, worker
 	if psc.RunAsNonRoot == nil || !*psc.RunAsNonRoot {
 		t.Errorf("RunAsNonRoot = %v, want true", psc.RunAsNonRoot)
 	}
-	if psc.RunAsUser == nil || *psc.RunAsUser != 65532 {
-		t.Errorf("RunAsUser = %v, want 65532", psc.RunAsUser)
+	if psc.RunAsUser != nil {
+		t.Errorf("RunAsUser = %v, want nil (OpenShift restricted-v2 arbitrary UID compatibility)", *psc.RunAsUser)
 	}
-	if psc.RunAsGroup == nil || *psc.RunAsGroup != 65532 {
-		t.Errorf("RunAsGroup = %v, want 65532", psc.RunAsGroup)
+	if psc.RunAsGroup != nil {
+		t.Errorf("RunAsGroup = %v, want nil (OpenShift restricted-v2 arbitrary UID compatibility)", *psc.RunAsGroup)
 	}
-	if psc.FSGroup == nil || *psc.FSGroup != 65532 {
-		t.Errorf("FSGroup = %v, want 65532", psc.FSGroup)
+	if psc.FSGroup != nil {
+		t.Errorf("FSGroup = %v, want nil (OpenShift restricted-v2 arbitrary UID compatibility)", *psc.FSGroup)
 	}
 	if psc.SeccompProfile == nil || psc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
 		t.Errorf("SeccompProfile = %+v, want RuntimeDefault", psc.SeccompProfile)

@@ -42,7 +42,7 @@ RUN set -eux; \
     awk -v RS='' '/(^|\n)P:postgresql18-client\n/ { print; print "" }' \
       /lib/apk/db/installed >> /rootfs/lib/apk/db/installed; \
     printf 'nonroot:x:65532:65532:nonroot:/nonexistent:/sbin/nologin\n' > /rootfs/etc/passwd; \
-    printf 'nonroot:x:65532:\n' > /rootfs/etc/group; \
+    printf 'root:x:0:\nnonroot:x:65532:\n' > /rootfs/etc/group; \
     rm -rf /rootfs/var/cache/apk /rootfs/etc/apk/cache
 
 # Distroless-like minimal runtime image (no shell, no busybox, no package manager)

@@ -82,6 +82,9 @@ quarantineNetworkPolicies:
   dnsNamespace: kube-system
   dnsPodLabels:
     k8s-app: kube-dns
+  # DNS destination ports (UDP and TCP). On OpenShift (openshift-dns), set [53, 5353].
+  dnsPorts:
+    - 53
   # Post-DNAT Kubernetes API server CIDRs required by CNPG instance-manager and controller-manager.
   kubeApiServer:
     ports:

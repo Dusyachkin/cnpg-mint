@@ -64,7 +64,7 @@ Instead of brittle ad-hoc cron scripts, **cnpg-mint** turns DR drills into a dec
 - **Serialized queue & Reaper**: prevents resource storms across many databases via `--max-concurrent`, enforces queue/recovery/verify/total timeouts, and garbage-collects orphaned clusters/jobs.
 - **Defense-in-depth security**:
   - Strictly namespace-scoped RBAC (no `ClusterRole` on `Secret`).
-  - Pod Security Standards (`restricted`) for both the controller and verification Jobs.
+  - Pod Security Standards (`restricted`) and OpenShift `restricted-v2` SCC (arbitrary UID) compatibility out of the box for both the controller and verification Jobs.
   - Optional default-deny quarantine `NetworkPolicy` bundle isolating ephemeral PostgreSQL pods and verification Jobs (worker pods have zero egress to S3 or the Kubernetes API server).
 - **Rich Kubernetes & Prometheus observability**: native Kubernetes `Events` on `RecoveryPolicy` and `RecoveryRun` transitions, structured phase durations (`status.timings`), and a cache-backed Prometheus collector with schedule-aware staleness gauges.
 
@@ -76,7 +76,7 @@ Instead of brittle ad-hoc cron scripts, **cnpg-mint** turns DR drills into a dec
 
 | Component | Supported / Tested | Notes |
 |---|---|---|
-| Kubernetes | `1.28+` | Built against `k8s.io/api v0.37` |
+| Kubernetes / OpenShift | Kubernetes `1.28+`, OpenShift `4.12+` | Built against `k8s.io/api v0.37`; PSS `restricted` & OpenShift `restricted-v2` SCC compatible |
 | CloudNativePG | `postgresql.cnpg.io/v1` | Built against `cloudnative-pg/api v1.31.0` |
 | Backup Plugins | CNPG-I (`plugin-barman-cloud`, generic external cluster plugins) | Uses `ObjectStore` or generic CNPG-I plugin parameters |
 | PostgreSQL | `14` – `18` | Worker ships `postgresql-client-18` (`pg_amcheck`) and `pgx` |
@@ -210,6 +210,38 @@ EOF
 kubectl -n cnpg-mint-quarantine get recoverypolicies,recoveryruns
 ```
 
+<details>
+<summary><strong>Example output from a multi-database quarantine namespace</strong></summary>
+
+```text
+$ kubectl -n cnpg-mint-quarantine get recoverypolicies,recoveryruns
+NAME                                    SCHEDULE    SUSPEND   DRILL   RTO(S)   RPO(S)   AGE
+recoverypolicy.cnpg-mint.io/orders-db-dr   0 3 * * *   false     true    94       188      14d
+recoverypolicy.cnpg-mint.io/keycloak-dr    0 5 * * 1   false     true    127      132      14d
+recoverypolicy.cnpg-mint.io/billing-db-dr  0 5 * * 2   false     true    254      359      14d
+recoverypolicy.cnpg-mint.io/archive-db-dr  0 5 * * 3   false     true    94       4120     14d
+
+NAME                                                   POLICY          PHASE       DRILL   RTO(S)   RPO(S)   AGE
+recoveryrun.cnpg-mint.io/orders-db-dr-202612280300     orders-db-dr    Succeeded   true    94       188      7h
+recoveryrun.cnpg-mint.io/keycloak-dr-202612280500      keycloak-dr     Succeeded   true    127      132      5h
+recoveryrun.cnpg-mint.io/billing-db-dr-202612230500    billing-db-dr   Succeeded   true    254      359      5d
+recoveryrun.cnpg-mint.io/archive-db-dr-202612240500    archive-db-dr   Succeeded   true    94       4120     4d
+```
+
+```yaml
+$ kubectl -n cnpg-mint-quarantine get recoverypolicy orders-db-dr -o jsonpath='{.status.lastDrill}' | yq -P
+completedAt: "2026-12-28T03:02:11Z"
+lastSuccessAt: "2026-12-28T03:02:11Z"
+message: Verification succeeded (pg_amcheck and 1 assertion(s) passed)
+passed: true
+rpoSeconds: 188
+rpoSource: Transaction
+rtoSeconds: 94
+runName: orders-db-dr-202612280300
+```
+
+</details>
+
 ## On-demand forensics & PITR (`RecoveryRun` overrides)
 
 You can recover a backup to an exact Point-In-Time Recovery (PITR) target and retain the ephemeral quarantine cluster for interactive forensic inspection without modifying the parent `RecoveryPolicy`:
@@ -293,6 +325,8 @@ kubectl apply -f examples/monitoring/prometheusrule.yaml
 make test             # Run unit and envtest integration tests
 make lint             # Run golangci-lint
 make helm-lint        # Sync CRDs and Grafana dashboard into Helm chart and run helm lint
+make test-e2e         # Run fast Kind E2E reconciliation and verification worker suite
+make test-e2e-full    # Run full Kind CloudNativePG + barman-cloud + S3 DR drill suite
 make build-installer  # Render dist/install.yaml locally
 ```
 
@@ -310,8 +344,8 @@ Pushing a signed SemVer tag (`vX.Y.Z`) triggers the [release workflow](.github/w
 Verify release artifacts with the GitHub CLI:
 
 ```bash
-gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint:v0.2.1 --owner Dusyachkin
-gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint-worker:v0.2.1 --owner Dusyachkin
+gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint:v0.2.2 --owner Dusyachkin
+gh attestation verify oci://ghcr.io/dusyachkin/cnpg-mint-worker:v0.2.2 --owner Dusyachkin
 ```
 
 </details>

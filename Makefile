@@ -89,8 +89,13 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 	esac
 
 .PHONY: test-e2e
-test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
-	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v -ginkgo.v
+test-e2e: setup-test-e2e manifests generate fmt vet ## Run the fast PR e2e tests in an isolated Kind cluster.
+	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -timeout=15m -tags=e2e ./test/e2e/ -v -ginkgo.v -ginkgo.label-filter="!full-dr"
+	$(MAKE) cleanup-test-e2e
+
+.PHONY: test-e2e-full
+test-e2e-full: setup-test-e2e manifests generate fmt vet ## Run the full DR stack e2e tests (CloudNativePG + barman-cloud + S3) in Kind.
+	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -timeout=30m -tags=e2e ./test/e2e/ -v -ginkgo.v -ginkgo.label-filter="full-dr"
 	$(MAKE) cleanup-test-e2e
 
 .PHONY: cleanup-test-e2e
@@ -205,6 +210,16 @@ deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	cp -R config "$$tmpdir/config"; \
 	(cd "$$tmpdir/config/manager" && "$(KUSTOMIZE)" edit set image controller=${IMG}); \
+	printf '%s\n' \
+		'- op: add' \
+		'  path: /spec/template/spec/containers/0/args/-' \
+		'  value: --worker-image=${WORKER_IMG}' \
+		> "$$tmpdir/config/default/manager_worker_image_patch.yaml"; \
+	printf '%s\n' \
+		'- path: manager_worker_image_patch.yaml' \
+		'  target:' \
+		'    kind: Deployment' \
+		>> "$$tmpdir/config/default/kustomization.yaml"; \
 	"$(KUSTOMIZE)" build "$$tmpdir/config/default" | "$(KUBECTL)" apply -f -
 
 .PHONY: undeploy

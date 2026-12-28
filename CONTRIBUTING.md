@@ -24,6 +24,8 @@ make manifests generate  # Regenerate CRDs, RBAC, and DeepCopy after editing api
 make test                # Run unit and envtest integration tests
 make lint                # Run golangci-lint
 make helm-lint           # Sync CRDs into charts/cnpg-mint/crds/ and run helm lint
+make test-e2e            # Run fast Kind E2E suite (isolated Kind cluster)
+make test-e2e-full       # Run full Kind DR drill E2E (CloudNativePG + barman-cloud + S3)
 make build-installer     # Render dist/install.yaml locally
 ```
 
