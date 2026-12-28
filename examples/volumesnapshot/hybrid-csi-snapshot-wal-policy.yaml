@@ -1,0 +1,77 @@
+# Hybrid online CSI VolumeSnapshot + read-only barmanObjectStore WAL catch-up RecoveryPolicy
+# for the cnpg-mint quarantine namespace.
+#
+# Use this topology for multi-TB databases where restoring a full base backup over S3 exceeds your
+# RTO budget: CloudNativePG clones PGDATA instantaneously from the newest readyToUse CSI
+# VolumeSnapshot and replays continuous WAL segments from the read-only ObjectStore archive.
+#
+# Dedicated WAL PVC note (CloudNativePG online hot snapshots):
+# - During an online hot snapshot, CloudNativePG snapshots PG_DATA while archiving WAL continuously.
+# - If your production Cluster uses a separate walStorage PVC (PGDATA/pg_wal symlinked to
+#   /var/lib/postgresql/wal/pg_wal), set spec.recovery.walStorageSize (without setting
+#   spec.source.volumeSnapshots.walStorage) so the restored quarantine Cluster mounts an empty
+#   dedicated WAL PVC while replaying WAL from the ObjectStore.
+#
+# IMPORTANT: Always use dedicated READ-ONLY object storage credentials in cnpg-mint-quarantine
+# (see examples/quickstart/ro-objectstore.yaml). cnpg-mint never enables WAL archiving on the
+# quarantine Cluster.
+apiVersion: cnpg-mint.io/v1alpha1
+kind: RecoveryPolicy
+metadata:
+  name: ledger-hybrid-csi-wal-dr
+  namespace: cnpg-mint-quarantine
+spec:
+  schedule: "0 4 * * *"
+  concurrencyPolicy: Forbid
+  historyLimit:
+    successful: 5
+    failed: 5
+  source:
+    volumeSnapshots:
+      storage:
+        selector:
+          matchLabels:
+            cnpg.io/cluster: ledger-pg
+            cnpg.io/pvcRole: PG_DATA
+    barmanObjectStore:
+      objectStoreName: ledger-prod-ro-store
+      serverName: ledger-pg
+    # Optional rolling PITR lookback target (requires retaining older VolumeSnapshots; cnpg-mint
+    # automatically selects the newest readyToUse VolumeSnapshot with status.creationTime <=
+    # effectiveTargetTime = recoveryStartedAt - targetTimeOffset):
+    # recoveryTarget:
+    #   targetTimeOffset: 6h
+  recovery:
+    imageName: ghcr.io/cloudnative-pg/postgresql:17.2
+    storageSize: 500Gi
+    # Uncomment if the production Cluster uses a dedicated walStorage volume:
+    walStorageSize: 50Gi
+    resources:
+      requests:
+        cpu: "1"
+        memory: 4Gi
+      limits:
+        cpu: "4"
+        memory: 16Gi
+  verify:
+    enabled: true
+    rtoThreshold: 15m
+    rpoThreshold: 30m
+    requireRPO: true
+    amcheck:
+      mode: btree
+      jobs: 4
+      includeSchemas:
+        - public
+        - ledger
+    schemaCheck:
+      enabled: true
+    assertions:
+      - name: ledger-entries-present
+        database: ledger
+        query: "SELECT EXISTS (SELECT 1 FROM ledger.entries)"
+  timeouts:
+    queue: 12h
+    recovery: 30m
+    verify: 30m
+    total: 90m

@@ -19,10 +19,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/yaml"
+
+	"github.com/Dusyachkin/cnpg-mint/api/v1alpha1"
 )
 
 const (
 	releaseName      = "cnpg-mint"
+	managerRoleName  = "cnpg-mint-manager-role"
 	pgPolicyName     = "cnpg-mint-pg-policy"
 	verifyJobPolicy  = "cnpg-mint-verify-job-policy"
 	managerPolicy    = "cnpg-mint-manager-policy"
@@ -591,7 +594,7 @@ func TestHelmChart_RBACNamespaceScopedEvents(t *testing.T) {
 	for _, raw := range decodeManifests(t, rendered) {
 		switch raw.GetKind() {
 		case "Role":
-			if raw.GetName() == "cnpg-mint-manager-role" {
+			if raw.GetName() == managerRoleName {
 				foundManagerRole = true
 				coreEventsOK, eventsV1OK = checkManagerEventsRole(t, raw)
 			}
@@ -601,14 +604,35 @@ func TestHelmChart_RBACNamespaceScopedEvents(t *testing.T) {
 	}
 
 	if !foundManagerRole {
-		t.Fatal("expected Role cnpg-mint-manager-role to be rendered")
+		t.Fatalf("expected Role %s to be rendered", managerRoleName)
 	}
 	if !coreEventsOK || !eventsV1OK {
 		t.Errorf("manager Role events coverage: core=%v events.k8s.io=%v, want both true", coreEventsOK, eventsV1OK)
 	}
 }
 
-func checkManagerEventsRole(t *testing.T, raw unstructured.Unstructured) (bool, bool) {
+func TestHelmChart_RBACNamespaceScopedVolumeSnapshots(t *testing.T) {
+	rendered := renderChart(t)
+	var foundManagerRole bool
+
+	for _, raw := range decodeManifests(t, rendered) {
+		switch raw.GetKind() {
+		case "Role":
+			if raw.GetName() == managerRoleName {
+				foundManagerRole = true
+				assertManagerVolumeSnapshotsRole(t, raw)
+			}
+		case "ClusterRole":
+			assertNoDataOrEventClusterRole(t, raw)
+		}
+	}
+
+	if !foundManagerRole {
+		t.Fatalf("expected Role %s to be rendered", managerRoleName)
+	}
+}
+
+func unmarshalRole(t *testing.T, raw unstructured.Unstructured) rbacv1.Role {
 	t.Helper()
 
 	data, err := raw.MarshalJSON()
@@ -619,7 +643,13 @@ func checkManagerEventsRole(t *testing.T, raw unstructured.Unstructured) (bool, 
 	if err := yaml.Unmarshal(data, &role); err != nil {
 		t.Fatalf("unmarshal Role: %v", err)
 	}
+	return role
+}
 
+func checkManagerEventsRole(t *testing.T, raw unstructured.Unstructured) (bool, bool) {
+	t.Helper()
+
+	role := unmarshalRole(t, raw)
 	var coreOK, eventsV1OK bool
 	for _, rule := range role.Rules {
 		if !slices.Contains(rule.Resources, "events") {
@@ -634,6 +664,35 @@ func checkManagerEventsRole(t *testing.T, raw unstructured.Unstructured) (bool, 
 	return coreOK, eventsV1OK
 }
 
+func assertManagerVolumeSnapshotsRole(t *testing.T, raw unstructured.Unstructured) {
+	t.Helper()
+
+	role := unmarshalRole(t, raw)
+	var snapshotRules int
+	for _, rule := range role.Rules {
+		if slices.Contains(rule.Resources, "volumesnapshotcontents") {
+			t.Errorf("Role %s must not grant permissions on volumesnapshotcontents: %+v", role.Name, rule)
+		}
+		if !slices.Contains(rule.APIGroups, "snapshot.storage.k8s.io") &&
+			!slices.Contains(rule.Resources, "volumesnapshots") {
+			continue
+		}
+		snapshotRules++
+		if !slices.Equal(rule.APIGroups, []string{"snapshot.storage.k8s.io"}) {
+			t.Errorf("volumesnapshots rule apiGroups = %v, want [snapshot.storage.k8s.io]", rule.APIGroups)
+		}
+		if !slices.Equal(rule.Resources, []string{"volumesnapshots"}) {
+			t.Errorf("volumesnapshots rule resources = %v, want [volumesnapshots]", rule.Resources)
+		}
+		if !slices.Equal(rule.Verbs, []string{"get", "list"}) {
+			t.Errorf("volumesnapshots rule verbs = %v, want exact [get list]", rule.Verbs)
+		}
+	}
+	if snapshotRules != 1 {
+		t.Fatalf("expected 1 snapshot.storage.k8s.io/volumesnapshots rule on %s, got %d", role.Name, snapshotRules)
+	}
+}
+
 func assertNoDataOrEventClusterRole(t *testing.T, raw unstructured.Unstructured) {
 	t.Helper()
 
@@ -645,9 +704,83 @@ func assertNoDataOrEventClusterRole(t *testing.T, raw unstructured.Unstructured)
 	if err := yaml.Unmarshal(data, &cr); err != nil {
 		t.Fatalf("unmarshal ClusterRole: %v", err)
 	}
+	forbiddenResources := []string{"secrets", "events", "volumesnapshots", "volumesnapshotcontents"}
 	for _, rule := range cr.Rules {
-		if slices.Contains(rule.Resources, "secrets") || slices.Contains(rule.Resources, "events") {
-			t.Errorf("ClusterRole %s must not grant permissions on secrets or events: %+v", cr.Name, rule)
+		for _, res := range forbiddenResources {
+			if slices.Contains(rule.Resources, res) {
+				t.Errorf("ClusterRole %s must not grant permissions on %s: %+v", cr.Name, res, rule)
+			}
+		}
+	}
+}
+
+func TestExamples_VolumeSnapshotAndPluginManifests(t *testing.T) {
+	patterns := []string{
+		filepath.Join("..", "..", "examples", "volumesnapshot", "*.yaml"),
+		filepath.Join("..", "..", "examples", "plugins", "*.yaml"),
+	}
+	var files []string
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			t.Fatalf("glob %q: %v", pattern, err)
+		}
+		if len(matches) == 0 {
+			t.Fatalf("expected at least 1 example manifest matching %q", pattern)
+		}
+		files = append(files, matches...)
+	}
+
+	for _, path := range files {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			rawBytes, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			docs := decodeManifests(t, string(rawBytes))
+			if len(docs) == 0 {
+				t.Fatalf("expected at least 1 Kubernetes manifest in %s", path)
+			}
+			for i, doc := range docs {
+				validateExampleDocument(t, path, i, doc)
+			}
+		})
+	}
+}
+
+func validateExampleDocument(t *testing.T, path string, idx int, doc unstructured.Unstructured) {
+	t.Helper()
+
+	if doc.GetAPIVersion() == "" {
+		t.Errorf("%s doc[%d] missing apiVersion", path, idx)
+	}
+	if doc.GetKind() == "" {
+		t.Errorf("%s doc[%d] missing kind", path, idx)
+	}
+	if doc.GetName() == "" && doc.GetGenerateName() == "" {
+		t.Errorf("%s doc[%d] (%s) missing metadata.name and metadata.generateName", path, idx, doc.GetKind())
+	}
+	if doc.GetAPIVersion() != v1alpha1.GroupVersion.String() {
+		return
+	}
+
+	payload, err := doc.MarshalJSON()
+	if err != nil {
+		t.Fatalf("%s doc[%d] marshal JSON: %v", path, idx, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.DisallowUnknownFields()
+
+	switch doc.GetKind() {
+	case "RecoveryPolicy":
+		var policy v1alpha1.RecoveryPolicy
+		if err := dec.Decode(&policy); err != nil {
+			t.Errorf("%s doc[%d] strict RecoveryPolicy decode failed: %v", path, idx, err)
+		}
+	case "RecoveryRun":
+		var run v1alpha1.RecoveryRun
+		if err := dec.Decode(&run); err != nil {
+			t.Errorf("%s doc[%d] strict RecoveryRun decode failed: %v", path, idx, err)
 		}
 	}
 }

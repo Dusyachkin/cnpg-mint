@@ -1,0 +1,85 @@
+# CloudNativePG pgBackRest CNPG-I plugin RecoveryPolicy with rolling PITR verification
+# for the cnpg-mint quarantine namespace.
+#
+# Prerequisites:
+# 1. The pgBackRest CNPG-I plugin (pgbackrest.cnpg.opera.com) deployed alongside CloudNativePG.
+# 2. A read-only pgBackRest repository configuration CR (referenced below via pgbackrestObjectName)
+#    in cnpg-mint-quarantine backed by dedicated READ-ONLY object storage credentials
+#    (s3:GetObject / s3:ListBucket only; never grant write, expire, or delete permissions).
+#    cnpg-mint leaves Cluster.spec.plugins and isWALArchiver unset on every quarantine Cluster so
+#    ephemeral pods never archive WAL or mutate production pgBackRest stanzas.
+#
+# Rolling PITR verification (targetTimeOffset: 25h + rpoThreshold: 1h):
+# - Recovering only to the latest WAL tip can mask a corrupted older base backup or a silent WAL
+#   gap right after yesterday's backup window.
+# - Setting targetTimeOffset: 25h anchors each drill idempotently to
+#   effectiveTargetTime = RecoveryRun.status.recoveryStartedAt - 25h (recorded in
+#   RecoveryRun.status.effectiveTargetTime) without giving cnpg-mint S3 credentials.
+# - rpoSeconds is measured relative to effectiveTargetTime, so rpoThreshold: 1h verifies that
+#   PostgreSQL recovered cleanly to within 1 hour of the 25h-ago target and updates
+#   RecoveryPolicy.status.lastDrill and cnpg_mint_drill_* SLA gauges on every scheduled run.
+#
+# Adapting to other CNPG-I plugins or hybrid CSI snapshots:
+# - Any CNPG-I external cluster backup plugin works with spec.source.plugin: set spec.source.plugin.name
+#   to the plugin's socket/identifier and pass plugin-specific keys under spec.source.plugin.parameters
+#   (forwarded verbatim to Cluster.spec.externalClusters[0].plugin.parameters).
+# - You can also combine spec.source.plugin with spec.source.volumeSnapshots for hybrid CSI block
+#   restore + pgBackRest WAL replay:
+#     source:
+#       volumeSnapshots:
+#         storage:
+#           selector:
+#             matchLabels:
+#               cnpg.io/cluster: billing-pg
+#               cnpg.io/pvcRole: PG_DATA
+#       plugin:
+#         name: pgbackrest.cnpg.opera.com
+#         parameters:
+#           pgbackrestObjectName: billing-prod-ro-repo
+#           stanza: billing-pg
+apiVersion: cnpg-mint.io/v1alpha1
+kind: RecoveryPolicy
+metadata:
+  name: billing-pgbackrest-rolling-pitr-dr
+  namespace: cnpg-mint-quarantine
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  historyLimit:
+    successful: 5
+    failed: 5
+  source:
+    plugin:
+      name: pgbackrest.cnpg.opera.com
+      parameters:
+        pgbackrestObjectName: billing-prod-ro-repo
+        stanza: billing-pg
+    recoveryTarget:
+      targetTimeOffset: 25h
+  recovery:
+    imageName: ghcr.io/cloudnative-pg/postgresql:17.2
+    storageSize: 100Gi
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+  verify:
+    enabled: true
+    rtoThreshold: 20m
+    rpoThreshold: 1h
+    requireRPO: true
+    amcheck:
+      mode: btree
+      jobs: 2
+    assertions:
+      - name: billing-invoices-exist
+        database: billing
+        query: "SELECT EXISTS (SELECT 1 FROM public.invoices)"
+  timeouts:
+    queue: 12h
+    recovery: 30m
+    verify: 20m
+    total: 90m

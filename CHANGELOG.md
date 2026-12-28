@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rolling Point-In-Time Recovery (PITR) drill target `recoveryTarget.targetTimeOffset` (`metav1.Duration > 0s`, mutually exclusive with `targetTime`, `targetLSN`, `targetName`, and `targetXID`, and combinable with `backupID` and `exclusive`) anchored idempotently to `RecoveryRun.status.recoveryStartedAt` and persisted in `RecoveryRun.status.effectiveTargetTime` without granting `cnpg-mint` S3 credentials.
+- Pure cold and hybrid CSI `VolumeSnapshot` recovery sources (`RecoveryPolicy.spec.source.volumeSnapshots` and immutable `RecoveryRun.spec.volumeSnapshots` overrides): supports static `name` and dynamic label `selector` (`status.readyToUse == true`, newest-first by CSI `status.creationTime`) via uncached `APIReader` with automatic `cnpg.io/backupName` and configurable `groupByLabel` multi-volume consistency pairing across `storage`, `walStorage`, and `tablespaceStorage`, recorded in `RecoveryRun.status.volumeSnapshots`.
+- Dedicated WAL and PostgreSQL tablespace PVC sizing on `RecoveryPolicy.spec.recovery` (`walStorageSize`, `walStorageClassName`, and `tablespaces[]`) with cross-field CEL `XValidation` rules supporting both multi-volume cold CSI snapshots and CloudNativePG online hot `PG_DATA` snapshots with separate `walStorage`.
+- Third-tier `VolumeSnapshot` RPO fallback (`rpoSource: VolumeSnapshot`) deriving `recoveryPointTime` and `rpoSeconds` from CSI-reported `VolumeSnapshot.status.creationTime` for pure cold CSI snapshot policies without WAL archive logs or `backup_label.old`.
+- Strictly namespace-scoped read-only RBAC permission (`verbs: [get, list]` on `snapshot.storage.k8s.io/volumesnapshots`) in the quarantine manager `Role` across Kustomize and Helm manifests (with zero `ClusterRole` permissions on `volumesnapshots`, `volumesnapshotcontents`, or `secrets`).
+- Ready-to-use manifests for pure cold CSI `VolumeSnapshot` drills ([examples/volumesnapshot/pure-csi-snapshot-policy.yaml](examples/volumesnapshot/pure-csi-snapshot-policy.yaml)), hybrid CSI `VolumeSnapshot` + `barmanObjectStore` WAL catch-up ([examples/volumesnapshot/hybrid-csi-snapshot-wal-policy.yaml](examples/volumesnapshot/hybrid-csi-snapshot-wal-policy.yaml)), and `pgBackRest` (`pgbackrest.cnpg.opera.com`) / generic CNPG-I plugins ([examples/plugins/pgbackrest-policy.yaml](examples/plugins/pgbackrest-policy.yaml)), validated in chart tests.
+
+### Changed
+
+- Anchored technical RPO calculations (`Transaction`, `BaseBackup`, and `VolumeSnapshot` tiers) to `RecoveryRun.status.effectiveTargetTime` when `targetTimeOffset` is active (falling back to `recoveryStartedAt`), enforcing `rpoThreshold` / `requireRPO` and updating `RecoveryPolicy.status.lastDrill` and `cnpg_mint_drill_*` SLA metrics for scheduled rolling PITR policies while keeping `RecoveryRun.spec.{recoveryTarget,volumeSnapshots}` overrides SLA-isolated.
+- Generalized `SourceSpec` CEL `XValidation` rules to allow standalone `volumeSnapshots`, standalone `barmanObjectStore` / `plugin`, and hybrid `volumeSnapshots` + `barmanObjectStore` / `plugin` topologies (requiring `barmanObjectStore` or `plugin` whenever `recoveryTarget` is set).
+
 ## [0.2.2] - 2026-12-28
 
 > [!NOTE]
