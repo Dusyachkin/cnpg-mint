@@ -78,8 +78,8 @@ type CNPGPluginSource struct {
 }
 
 // RecoveryTargetSpec defines optional Point-In-Time Recovery (PITR) targets.
-// +kubebuilder:validation:XValidation:rule="(has(self.targetTime) && size(self.targetTime) > 0 ? 1 : 0) + (has(self.targetLSN) && size(self.targetLSN) > 0 ? 1 : 0) + (has(self.targetName) && size(self.targetName) > 0 ? 1 : 0) + (has(self.targetXID) && size(self.targetXID) > 0 ? 1 : 0) <= 1",message="at most one of targetTime, targetLSN, targetName, or targetXID may be specified"
-// +kubebuilder:validation:XValidation:rule="!has(self.exclusive) || !self.exclusive || (has(self.targetTime) && size(self.targetTime) > 0) || (has(self.targetLSN) && size(self.targetLSN) > 0) || (has(self.targetXID) && size(self.targetXID) > 0)",message="exclusive requires targetTime, targetLSN, or targetXID"
+// +kubebuilder:validation:XValidation:rule="(has(self.targetTime) && size(self.targetTime) > 0 ? 1 : 0) + (has(self.targetTimeOffset) && size(self.targetTimeOffset) > 0 ? 1 : 0) + (has(self.targetLSN) && size(self.targetLSN) > 0 ? 1 : 0) + (has(self.targetName) && size(self.targetName) > 0 ? 1 : 0) + (has(self.targetXID) && size(self.targetXID) > 0 ? 1 : 0) <= 1",message="at most one of targetTime, targetTimeOffset, targetLSN, targetName, or targetXID may be specified"
+// +kubebuilder:validation:XValidation:rule="!has(self.exclusive) || !self.exclusive || (has(self.targetTime) && size(self.targetTime) > 0) || (has(self.targetTimeOffset) && size(self.targetTimeOffset) > 0) || (has(self.targetLSN) && size(self.targetLSN) > 0) || (has(self.targetXID) && size(self.targetXID) > 0)",message="exclusive requires targetTime, targetTimeOffset, targetLSN, or targetXID"
 type RecoveryTargetSpec struct {
 	// backupID specifies an explicit backup ID to recover from.
 	// +optional
@@ -88,6 +88,12 @@ type RecoveryTargetSpec struct {
 	// targetTime specifies the target recovery timestamp (RFC3339 or PostgreSQL timestamp).
 	// +optional
 	TargetTime string `json:"targetTime,omitempty"`
+
+	// targetTimeOffset specifies a rolling lookback offset anchored to RecoveryRun.status.recoveryStartedAt
+	// (e.g. "6h" or "25h" recovers to recoveryStartedAt minus targetTimeOffset).
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="targetTimeOffset must be a positive duration"
+	// +optional
+	TargetTimeOffset *metav1.Duration `json:"targetTimeOffset,omitempty"`
 
 	// targetLSN specifies the target WAL LSN.
 	// +optional
@@ -110,8 +116,56 @@ type RecoveryTargetSpec struct {
 	Exclusive *bool `json:"exclusive,omitempty"`
 }
 
+// VolumeSnapshotRef selects a CSI VolumeSnapshot in the quarantine namespace either
+// by explicit resource name or dynamically by label selector (picking the newest
+// snapshot with status.readyToUse == true).
+// +kubebuilder:validation:XValidation:rule="(has(self.name) && size(self.name) > 0 ? 1 : 0) + (has(self.selector) ? 1 : 0) == 1",message="exactly one of name or selector must be specified"
+// +kubebuilder:validation:XValidation:rule="!has(self.selector) || (has(self.selector.matchLabels) && size(self.selector.matchLabels) > 0) || (has(self.selector.matchExpressions) && size(self.selector.matchExpressions) > 0)",message="selector must specify at least one of matchLabels or matchExpressions"
+type VolumeSnapshotRef struct {
+	// name is the explicit VolumeSnapshot name in the quarantine namespace.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	Name string `json:"name,omitempty"`
+
+	// selector dynamically selects the newest readyToUse VolumeSnapshot matching
+	// these labels in the quarantine namespace when a RecoveryRun starts restoring.
+	// +optional
+	Selector *metav1.LabelSelector `json:"selector,omitempty"`
+}
+
+// VolumeSnapshotsSource configures CSI VolumeSnapshot recovery for PGDATA and optional
+// separate WAL or tablespace volumes. May be used standalone (pure cold snapshot restore)
+// or combined with barmanObjectStore / plugin (hybrid snapshot + WAL catch-up).
+type VolumeSnapshotsSource struct {
+	// storage selects the PGDATA VolumeSnapshot.
+	// +required
+	Storage VolumeSnapshotRef `json:"storage"`
+
+	// walStorage optionally selects a dedicated PG_WAL VolumeSnapshot (requires recovery.walStorageSize).
+	// Omit for single-volume clusters or online hot snapshots where only PGDATA is snapshotted.
+	// +optional
+	WalStorage *VolumeSnapshotRef `json:"walStorage,omitempty"`
+
+	// tablespaceStorage optionally maps PostgreSQL tablespace names to VolumeSnapshots
+	// (each key must have a matching entry in recovery.tablespaces).
+	// +kubebuilder:validation:MaxProperties=12
+	// +optional
+	TablespaceStorage map[string]VolumeSnapshotRef `json:"tablespaceStorage,omitempty"`
+
+	// groupByLabel optionally enforces that dynamically selected walStorage and tablespaceStorage
+	// snapshots carry the same label value as the selected storage snapshot.
+	// When omitted, cnpg.io/backupName is matched automatically whenever present on the storage snapshot.
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:XValidation:rule="size(self) == 0 || (size(self.trim()) > 0 && !self.matches(r'[\\x00-\\x1f\\x7f]'))",message="groupByLabel must be non-blank and free of control characters"
+	// +optional
+	GroupByLabel string `json:"groupByLabel,omitempty"`
+}
+
 // SourceSpec defines where the quarantine Cluster recovers production backups from.
-// +kubebuilder:validation:XValidation:rule="(has(self.barmanObjectStore) && !has(self.plugin)) || (!has(self.barmanObjectStore) && has(self.plugin))",message="exactly one of barmanObjectStore or plugin must be specified"
+// +kubebuilder:validation:XValidation:rule="!(has(self.barmanObjectStore) && has(self.plugin))",message="barmanObjectStore and plugin are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="has(self.barmanObjectStore) || has(self.plugin) || has(self.volumeSnapshots)",message="at least one of barmanObjectStore, plugin, or volumeSnapshots must be specified"
+// +kubebuilder:validation:XValidation:rule="!has(self.recoveryTarget) || has(self.barmanObjectStore) || has(self.plugin)",message="recoveryTarget requires barmanObjectStore or plugin for WAL archive recovery"
 type SourceSpec struct {
 	// barmanObjectStore configures recovery from a CNPG-I barman-cloud ObjectStore.
 	// +optional
@@ -120,6 +174,11 @@ type SourceSpec struct {
 	// plugin configures recovery from any CNPG-I backup plugin.
 	// +optional
 	Plugin *CNPGPluginSource `json:"plugin,omitempty"`
+
+	// volumeSnapshots configures recovery from CSI VolumeSnapshots in the quarantine namespace
+	// (standalone cold snapshot restore, or combined with barmanObjectStore/plugin for WAL catch-up).
+	// +optional
+	VolumeSnapshots *VolumeSnapshotsSource `json:"volumeSnapshots,omitempty"`
 
 	// recoveryTarget optionally constrains recovery to a specific PITR target.
 	// +optional
@@ -151,6 +210,26 @@ type ExtensionSpec struct {
 	LdLibraryPath []string `json:"ldLibraryPath,omitempty"`
 }
 
+// TablespaceRecoverySpec configures PVC sizing and StorageClass for a PostgreSQL tablespace
+// in the quarantine Cluster.
+type TablespaceRecoverySpec struct {
+	// name is the PostgreSQL tablespace name (must not start with reserved prefix pg_).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:XValidation:rule="size(self.trim()) > 0 && !self.startsWith('pg_') && !self.matches(r'[\\x00-\\x1f\\x7f]')",message="tablespace name must be non-blank, free of control characters, and must not start with reserved prefix pg_"
+	// +required
+	Name string `json:"name"`
+
+	// storageSize is the PVC size for this tablespace in the quarantine Cluster.
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self > 0 : quantity(self).isGreaterThan(quantity('0'))",message="storageSize must be greater than zero"
+	// +required
+	StorageSize resource.Quantity `json:"storageSize"`
+
+	// storageClassName optionally overrides recovery.storageClassName for this tablespace PVC.
+	// +optional
+	StorageClassName *string `json:"storageClassName,omitempty"`
+}
+
 // RecoverySpec defines the ephemeral quarantine CNPG Cluster configuration.
 type RecoverySpec struct {
 	// imageName is the PostgreSQL container image. Must match production OS/glibc.
@@ -166,6 +245,23 @@ type RecoverySpec struct {
 	// storageClassName is the StorageClass for the quarantine PVC.
 	// +optional
 	StorageClassName *string `json:"storageClassName,omitempty"`
+
+	// walStorageSize optionally configures a dedicated PG_WAL PVC size in the quarantine Cluster.
+	// Required when source.volumeSnapshots.walStorage is specified or when production uses separate walStorage.
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self > 0 : quantity(self).isGreaterThan(quantity('0'))",message="walStorageSize must be greater than zero"
+	// +optional
+	WalStorageSize *resource.Quantity `json:"walStorageSize,omitempty"`
+
+	// walStorageClassName optionally overrides storageClassName for the dedicated PG_WAL PVC.
+	// +optional
+	WalStorageClassName *string `json:"walStorageClassName,omitempty"`
+
+	// tablespaces optionally configures dedicated PVCs for PostgreSQL tablespaces in the quarantine Cluster.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=12
+	// +optional
+	Tablespaces []TablespaceRecoverySpec `json:"tablespaces,omitempty"`
 
 	// resources specifies compute requests and limits for the quarantine PostgreSQL pod.
 	// +optional
@@ -515,6 +611,8 @@ func (t TimeoutsSpec) GetTotalTimeout() time.Duration {
 }
 
 // RecoveryPolicySpec defines the desired state of RecoveryPolicy.
+// +kubebuilder:validation:XValidation:rule="!has(self.source.volumeSnapshots) || !has(self.source.volumeSnapshots.walStorage) || has(self.recovery.walStorageSize)",message="recovery.walStorageSize is required when source.volumeSnapshots.walStorage is specified"
+// +kubebuilder:validation:XValidation:rule="!has(self.source.volumeSnapshots) || !has(self.source.volumeSnapshots.tablespaceStorage) || self.source.volumeSnapshots.tablespaceStorage.all(k, has(self.recovery.tablespaces) && self.recovery.tablespaces.exists(t, t.name == k))",message="every tablespace in source.volumeSnapshots.tablespaceStorage must be configured in recovery.tablespaces"
 type RecoveryPolicySpec struct {
 	// schedule is a standard 5-field cron expression (UTC) for triggering RecoveryRuns.
 	// +kubebuilder:validation:MinLength=1
@@ -599,11 +697,11 @@ type DrillSummary struct {
 	// +optional
 	RTOSeconds *int64 `json:"rtoSeconds,omitempty"`
 
-	// rpoSeconds is the measured technical RPO in seconds (nil if neither transaction nor base backup timestamp is available).
+	// rpoSeconds is the measured technical RPO in seconds (nil if no Transaction, BaseBackup, or VolumeSnapshot status.creationTime timestamp is available).
 	// +optional
 	RPOSeconds *int64 `json:"rpoSeconds,omitempty"`
 
-	// rpoSource identifies whether rpoSeconds came from a recovered Transaction or BaseBackup metadata.
+	// rpoSource identifies whether rpoSeconds came from a recovered Transaction, BaseBackup metadata, or VolumeSnapshot status.creationTime.
 	// +optional
 	RPOSource RPOSource `json:"rpoSource,omitempty"`
 

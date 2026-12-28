@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -149,4 +150,121 @@ func TestVerifySpecHelpers(t *testing.T) {
 			t.Fatal("ExpectedExtensions should enable HealthChecksSpec")
 		}
 	})
+}
+
+func TestRecoveryRunSpecHasOverrides(t *testing.T) {
+	const testPolicyName = "prod-pg"
+
+	tests := []struct {
+		name string
+		spec RecoveryRunSpec
+		want bool
+	}{
+		{
+			name: "policy-only run has no overrides",
+			spec: RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: testPolicyName},
+			},
+			want: false,
+		},
+		{
+			name: "zero keepClusterFor is not an override",
+			spec: RecoveryRunSpec{
+				PolicyRef:      corev1.LocalObjectReference{Name: testPolicyName},
+				KeepClusterFor: &metav1.Duration{Duration: 0},
+			},
+			want: false,
+		},
+		{
+			name: "positive keepClusterFor is an override",
+			spec: RecoveryRunSpec{
+				PolicyRef:      corev1.LocalObjectReference{Name: testPolicyName},
+				KeepClusterFor: &metav1.Duration{Duration: 2 * time.Hour},
+			},
+			want: true,
+		},
+		{
+			name: "static recoveryTarget.targetTime is an override",
+			spec: RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: testPolicyName},
+				RecoveryTarget: &RecoveryTargetSpec{
+					TargetTime: "2026-12-28T00:00:00Z",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "rolling recoveryTarget.targetTimeOffset is an override",
+			spec: RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: testPolicyName},
+				RecoveryTarget: &RecoveryTargetSpec{
+					TargetTimeOffset: &metav1.Duration{Duration: 6 * time.Hour},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "empty non-nil recoveryTarget is an override",
+			spec: RecoveryRunSpec{
+				PolicyRef:      corev1.LocalObjectReference{Name: testPolicyName},
+				RecoveryTarget: &RecoveryTargetSpec{},
+			},
+			want: true,
+		},
+		{
+			name: "volumeSnapshots with static name is an override",
+			spec: RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: testPolicyName},
+				VolumeSnapshots: &VolumeSnapshotsSource{
+					Storage: VolumeSnapshotRef{Name: "pg-snap-001"},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "volumeSnapshots with selector is an override",
+			spec: RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: testPolicyName},
+				VolumeSnapshots: &VolumeSnapshotsSource{
+					Storage: VolumeSnapshotRef{
+						Selector: &metav1.LabelSelector{
+							MatchLabels: map[string]string{"cnpg.io/cluster": testPolicyName},
+						},
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "skipVerify is an override",
+			spec: RecoveryRunSpec{
+				PolicyRef:  corev1.LocalObjectReference{Name: testPolicyName},
+				SkipVerify: true,
+			},
+			want: true,
+		},
+		{
+			name: "multiple overrides combined",
+			spec: RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: testPolicyName},
+				RecoveryTarget: &RecoveryTargetSpec{
+					TargetTimeOffset: &metav1.Duration{Duration: time.Hour},
+				},
+				VolumeSnapshots: &VolumeSnapshotsSource{
+					Storage: VolumeSnapshotRef{Name: "pg-snap-002"},
+				},
+				SkipVerify:     true,
+				KeepClusterFor: &metav1.Duration{Duration: 30 * time.Minute},
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.spec.HasOverrides(); got != tc.want {
+				t.Fatalf("HasOverrides() = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

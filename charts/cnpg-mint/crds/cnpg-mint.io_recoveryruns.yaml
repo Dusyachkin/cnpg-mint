@@ -107,28 +107,269 @@ spec:
                     description: targetTime specifies the target recovery timestamp
                       (RFC3339 or PostgreSQL timestamp).
                     type: string
+                  targetTimeOffset:
+                    description: |-
+                      targetTimeOffset specifies a rolling lookback offset anchored to RecoveryRun.status.recoveryStartedAt
+                      (e.g. "6h" or "25h" recovers to recoveryStartedAt minus targetTimeOffset).
+                    type: string
+                    x-kubernetes-validations:
+                    - message: targetTimeOffset must be a positive duration
+                      rule: duration(self) > duration('0s')
                   targetXID:
                     description: targetXID specifies a transaction ID to recover up
                       to.
                     type: string
                 type: object
                 x-kubernetes-validations:
-                - message: at most one of targetTime, targetLSN, targetName, or targetXID
-                    may be specified
+                - message: at most one of targetTime, targetTimeOffset, targetLSN,
+                    targetName, or targetXID may be specified
                   rule: '(has(self.targetTime) && size(self.targetTime) > 0 ? 1 :
-                    0) + (has(self.targetLSN) && size(self.targetLSN) > 0 ? 1 : 0)
-                    + (has(self.targetName) && size(self.targetName) > 0 ? 1 : 0)
-                    + (has(self.targetXID) && size(self.targetXID) > 0 ? 1 : 0) <=
-                    1'
-                - message: exclusive requires targetTime, targetLSN, or targetXID
+                    0) + (has(self.targetTimeOffset) && size(self.targetTimeOffset)
+                    > 0 ? 1 : 0) + (has(self.targetLSN) && size(self.targetLSN) >
+                    0 ? 1 : 0) + (has(self.targetName) && size(self.targetName) >
+                    0 ? 1 : 0) + (has(self.targetXID) && size(self.targetXID) > 0
+                    ? 1 : 0) <= 1'
+                - message: exclusive requires targetTime, targetTimeOffset, targetLSN,
+                    or targetXID
                   rule: '!has(self.exclusive) || !self.exclusive || (has(self.targetTime)
-                    && size(self.targetTime) > 0) || (has(self.targetLSN) && size(self.targetLSN)
+                    && size(self.targetTime) > 0) || (has(self.targetTimeOffset) &&
+                    size(self.targetTimeOffset) > 0) || (has(self.targetLSN) && size(self.targetLSN)
                     > 0) || (has(self.targetXID) && size(self.targetXID) > 0)'
               skipVerify:
                 default: false
                 description: skipVerify bypasses the verification Job and RTO/RPO
                   threshold checks for this run.
                 type: boolean
+              volumeSnapshots:
+                description: volumeSnapshots optionally overrides policy.spec.source.volumeSnapshots
+                  for on-demand snapshot restores.
+                properties:
+                  groupByLabel:
+                    description: |-
+                      groupByLabel optionally enforces that dynamically selected walStorage and tablespaceStorage
+                      snapshots carry the same label value as the selected storage snapshot.
+                      When omitted, cnpg.io/backupName is matched automatically whenever present on the storage snapshot.
+                    maxLength: 128
+                    type: string
+                    x-kubernetes-validations:
+                    - message: groupByLabel must be non-blank and free of control
+                        characters
+                      rule: size(self) == 0 || (size(self.trim()) > 0 && !self.matches(r'[\x00-\x1f\x7f]'))
+                  storage:
+                    description: storage selects the PGDATA VolumeSnapshot.
+                    properties:
+                      name:
+                        description: name is the explicit VolumeSnapshot name in the
+                          quarantine namespace.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      selector:
+                        description: |-
+                          selector dynamically selects the newest readyToUse VolumeSnapshot matching
+                          these labels in the quarantine namespace when a RecoveryRun starts restoring.
+                        properties:
+                          matchExpressions:
+                            description: matchExpressions is a list of label selector
+                              requirements. The requirements are ANDed.
+                            items:
+                              description: |-
+                                A label selector requirement is a selector that contains values, a key, and an operator that
+                                relates the key and values.
+                              properties:
+                                key:
+                                  description: key is the label key that the selector
+                                    applies to.
+                                  type: string
+                                operator:
+                                  description: |-
+                                    operator represents a key's relationship to a set of values.
+                                    Valid operators are In, NotIn, Exists and DoesNotExist.
+                                  type: string
+                                values:
+                                  description: |-
+                                    values is an array of string values. If the operator is In or NotIn,
+                                    the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                    the values array must be empty. This array is replaced during a strategic
+                                    merge patch.
+                                  items:
+                                    type: string
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                              required:
+                              - key
+                              - operator
+                              type: object
+                            type: array
+                            x-kubernetes-list-type: atomic
+                          matchLabels:
+                            additionalProperties:
+                              type: string
+                            description: |-
+                              matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                              map is equivalent to an element of matchExpressions, whose key field is "key", the
+                              operator is "In", and the values array contains only "value". The requirements are ANDed.
+                            type: object
+                        type: object
+                        x-kubernetes-map-type: atomic
+                    type: object
+                    x-kubernetes-validations:
+                    - message: exactly one of name or selector must be specified
+                      rule: '(has(self.name) && size(self.name) > 0 ? 1 : 0) + (has(self.selector)
+                        ? 1 : 0) == 1'
+                    - message: selector must specify at least one of matchLabels or
+                        matchExpressions
+                      rule: '!has(self.selector) || (has(self.selector.matchLabels)
+                        && size(self.selector.matchLabels) > 0) || (has(self.selector.matchExpressions)
+                        && size(self.selector.matchExpressions) > 0)'
+                  tablespaceStorage:
+                    additionalProperties:
+                      description: |-
+                        VolumeSnapshotRef selects a CSI VolumeSnapshot in the quarantine namespace either
+                        by explicit resource name or dynamically by label selector (picking the newest
+                        snapshot with status.readyToUse == true).
+                      properties:
+                        name:
+                          description: name is the explicit VolumeSnapshot name in
+                            the quarantine namespace.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        selector:
+                          description: |-
+                            selector dynamically selects the newest readyToUse VolumeSnapshot matching
+                            these labels in the quarantine namespace when a RecoveryRun starts restoring.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
+                      type: object
+                      x-kubernetes-validations:
+                      - message: exactly one of name or selector must be specified
+                        rule: '(has(self.name) && size(self.name) > 0 ? 1 : 0) + (has(self.selector)
+                          ? 1 : 0) == 1'
+                      - message: selector must specify at least one of matchLabels
+                          or matchExpressions
+                        rule: '!has(self.selector) || (has(self.selector.matchLabels)
+                          && size(self.selector.matchLabels) > 0) || (has(self.selector.matchExpressions)
+                          && size(self.selector.matchExpressions) > 0)'
+                    description: |-
+                      tablespaceStorage optionally maps PostgreSQL tablespace names to VolumeSnapshots
+                      (each key must have a matching entry in recovery.tablespaces).
+                    maxProperties: 12
+                    type: object
+                  walStorage:
+                    description: |-
+                      walStorage optionally selects a dedicated PG_WAL VolumeSnapshot (requires recovery.walStorageSize).
+                      Omit for single-volume clusters or online hot snapshots where only PGDATA is snapshotted.
+                    properties:
+                      name:
+                        description: name is the explicit VolumeSnapshot name in the
+                          quarantine namespace.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      selector:
+                        description: |-
+                          selector dynamically selects the newest readyToUse VolumeSnapshot matching
+                          these labels in the quarantine namespace when a RecoveryRun starts restoring.
+                        properties:
+                          matchExpressions:
+                            description: matchExpressions is a list of label selector
+                              requirements. The requirements are ANDed.
+                            items:
+                              description: |-
+                                A label selector requirement is a selector that contains values, a key, and an operator that
+                                relates the key and values.
+                              properties:
+                                key:
+                                  description: key is the label key that the selector
+                                    applies to.
+                                  type: string
+                                operator:
+                                  description: |-
+                                    operator represents a key's relationship to a set of values.
+                                    Valid operators are In, NotIn, Exists and DoesNotExist.
+                                  type: string
+                                values:
+                                  description: |-
+                                    values is an array of string values. If the operator is In or NotIn,
+                                    the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                    the values array must be empty. This array is replaced during a strategic
+                                    merge patch.
+                                  items:
+                                    type: string
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                              required:
+                              - key
+                              - operator
+                              type: object
+                            type: array
+                            x-kubernetes-list-type: atomic
+                          matchLabels:
+                            additionalProperties:
+                              type: string
+                            description: |-
+                              matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                              map is equivalent to an element of matchExpressions, whose key field is "key", the
+                              operator is "In", and the values array contains only "value". The requirements are ANDed.
+                            type: object
+                        type: object
+                        x-kubernetes-map-type: atomic
+                    type: object
+                    x-kubernetes-validations:
+                    - message: exactly one of name or selector must be specified
+                      rule: '(has(self.name) && size(self.name) > 0 ? 1 : 0) + (has(self.selector)
+                        ? 1 : 0) == 1'
+                    - message: selector must specify at least one of matchLabels or
+                        matchExpressions
+                      rule: '!has(self.selector) || (has(self.selector.matchLabels)
+                        && size(self.selector.matchLabels) > 0) || (has(self.selector.matchExpressions)
+                        && size(self.selector.matchExpressions) > 0)'
+                required:
+                - storage
+                type: object
             required:
             - policyRef
             type: object
@@ -141,6 +382,10 @@ spec:
               rule: (!has(self.recoveryTarget) && !has(oldSelf.recoveryTarget)) ||
                 (has(self.recoveryTarget) && has(oldSelf.recoveryTarget) && self.recoveryTarget
                 == oldSelf.recoveryTarget)
+            - message: volumeSnapshots is immutable
+              rule: (!has(self.volumeSnapshots) && !has(oldSelf.volumeSnapshots))
+                || (has(self.volumeSnapshots) && has(oldSelf.volumeSnapshots) && self.volumeSnapshots
+                == oldSelf.volumeSnapshots)
             - message: skipVerify is immutable
               rule: '(has(self.skipVerify) ? self.skipVerify : false) == (has(oldSelf.skipVerify)
                 ? oldSelf.skipVerify : false)'
@@ -323,15 +568,18 @@ spec:
                     type: boolean
                   rpoSeconds:
                     description: rpoSeconds is the technical RPO in seconds (nil if
-                      neither transaction nor base backup timestamp is available).
+                      no Transaction, BaseBackup, or VolumeSnapshot status.creationTime
+                      timestamp is available).
                     format: int64
                     type: integer
                   rpoSource:
                     description: rpoSource identifies whether rpoSeconds came from
-                      a recovered Transaction or BaseBackup metadata.
+                      a recovered Transaction, BaseBackup metadata, or VolumeSnapshot
+                      status.creationTime.
                     enum:
                     - Transaction
                     - BaseBackup
+                    - VolumeSnapshot
                     type: string
                   rtoSeconds:
                     description: rtoSeconds is the recovery time from Cluster creation
@@ -351,6 +599,11 @@ spec:
                 required:
                 - passed
                 type: object
+              effectiveTargetTime:
+                description: effectiveTargetTime records the concrete UTC PITR target
+                  timestamp resolved from targetTimeOffset.
+                format: date-time
+                type: string
               message:
                 description: message is a sanitized top-level status message.
                 type: string
@@ -386,8 +639,8 @@ spec:
                 format: date-time
                 type: string
               recoveryPointTime:
-                description: recoveryPointTime is the recovered transaction or base
-                  backup timestamp.
+                description: recoveryPointTime is the recovered Transaction, BaseBackup,
+                  or VolumeSnapshot status.creationTime timestamp.
                 format: date-time
                 type: string
               recoveryStartedAt:
@@ -453,6 +706,29 @@ spec:
                   and Verifying began.
                 format: date-time
                 type: string
+              volumeSnapshots:
+                description: volumeSnapshots records the concrete CSI VolumeSnapshot
+                  names and creationTime resolved for this run.
+                properties:
+                  creationTime:
+                    description: creationTime is the CSI-reported status.creationTime
+                      of the resolved storage VolumeSnapshot.
+                    format: date-time
+                    type: string
+                  storage:
+                    description: storage is the resolved PGDATA VolumeSnapshot name.
+                    type: string
+                  tablespaceStorage:
+                    additionalProperties:
+                      type: string
+                    description: tablespaceStorage maps PostgreSQL tablespace names
+                      to resolved VolumeSnapshot names.
+                    type: object
+                  walStorage:
+                    description: walStorage is the resolved PG_WAL VolumeSnapshot
+                      name, when configured.
+                    type: string
+                type: object
             type: object
         required:
         - spec

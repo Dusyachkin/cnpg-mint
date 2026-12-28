@@ -9,7 +9,7 @@ import (
 )
 
 // RPOSource identifies how RecoveryPointTime and RPOSeconds were determined.
-// +kubebuilder:validation:Enum=Transaction;BaseBackup
+// +kubebuilder:validation:Enum=Transaction;BaseBackup;VolumeSnapshot
 type RPOSource string
 
 const (
@@ -17,6 +17,8 @@ const (
 	RPOSourceTransaction RPOSource = "Transaction"
 	// RPOSourceBaseBackup indicates RPO fell back to the base backup timestamp from backup_label.old.
 	RPOSourceBaseBackup RPOSource = "BaseBackup"
+	// RPOSourceVolumeSnapshot indicates RPO fell back to the CSI VolumeSnapshot creationTime.
+	RPOSourceVolumeSnapshot RPOSource = "VolumeSnapshot"
 )
 
 // RecoveryRunPhase represents the lifecycle state of a RecoveryRun.
@@ -54,6 +56,7 @@ func (p RecoveryRunPhase) IsExecuting() bool {
 // +kubebuilder:validation:XValidation:rule="has(self.policyRef.name) && size(self.policyRef.name) > 0",message="policyRef.name must not be empty"
 // +kubebuilder:validation:XValidation:rule="self.policyRef == oldSelf.policyRef",message="policyRef is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(self.recoveryTarget) && !has(oldSelf.recoveryTarget)) || (has(self.recoveryTarget) && has(oldSelf.recoveryTarget) && self.recoveryTarget == oldSelf.recoveryTarget)",message="recoveryTarget is immutable"
+// +kubebuilder:validation:XValidation:rule="(!has(self.volumeSnapshots) && !has(oldSelf.volumeSnapshots)) || (has(self.volumeSnapshots) && has(oldSelf.volumeSnapshots) && self.volumeSnapshots == oldSelf.volumeSnapshots)",message="volumeSnapshots is immutable"
 // +kubebuilder:validation:XValidation:rule="(has(self.skipVerify) ? self.skipVerify : false) == (has(oldSelf.skipVerify) ? oldSelf.skipVerify : false)",message="skipVerify is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(self.keepClusterFor) && !has(oldSelf.keepClusterFor)) || (has(self.keepClusterFor) && has(oldSelf.keepClusterFor) && self.keepClusterFor == oldSelf.keepClusterFor)",message="keepClusterFor is immutable"
 type RecoveryRunSpec struct {
@@ -64,6 +67,10 @@ type RecoveryRunSpec struct {
 	// recoveryTarget optionally overrides policy.spec.source.recoveryTarget for on-demand PITR or forensics.
 	// +optional
 	RecoveryTarget *RecoveryTargetSpec `json:"recoveryTarget,omitempty"`
+
+	// volumeSnapshots optionally overrides policy.spec.source.volumeSnapshots for on-demand snapshot restores.
+	// +optional
+	VolumeSnapshots *VolumeSnapshotsSource `json:"volumeSnapshots,omitempty"`
 
 	// skipVerify bypasses the verification Job and RTO/RPO threshold checks for this run.
 	// +kubebuilder:default=false
@@ -85,11 +92,11 @@ func (s RecoveryRunSpec) GetKeepClusterFor() time.Duration {
 	return 0
 }
 
-// HasOverrides reports whether this RecoveryRun specifies on-demand forensic/PITR overrides
-// (recoveryTarget, skipVerify, or positive keepClusterFor) and should therefore be isolated
+// HasOverrides reports whether this RecoveryRun specifies on-demand forensic/PITR/snapshot overrides
+// (recoveryTarget, volumeSnapshots, skipVerify, or positive keepClusterFor) and should therefore be isolated
 // from RecoveryPolicy.status.lastDrill SLA metrics.
 func (s RecoveryRunSpec) HasOverrides() bool {
-	return s.RecoveryTarget != nil || s.SkipVerify || s.GetKeepClusterFor() > 0
+	return s.RecoveryTarget != nil || s.VolumeSnapshots != nil || s.SkipVerify || s.GetKeepClusterFor() > 0
 }
 
 // AssertionResult records the sanitized outcome of a single read-only SQL assertion.
@@ -147,11 +154,11 @@ type DrillStatus struct {
 	// +optional
 	RTOSeconds *int64 `json:"rtoSeconds,omitempty"`
 
-	// rpoSeconds is the technical RPO in seconds (nil if neither transaction nor base backup timestamp is available).
+	// rpoSeconds is the technical RPO in seconds (nil if no Transaction, BaseBackup, or VolumeSnapshot status.creationTime timestamp is available).
 	// +optional
 	RPOSeconds *int64 `json:"rpoSeconds,omitempty"`
 
-	// rpoSource identifies whether rpoSeconds came from a recovered Transaction or BaseBackup metadata.
+	// rpoSource identifies whether rpoSeconds came from a recovered Transaction, BaseBackup metadata, or VolumeSnapshot status.creationTime.
 	// +optional
 	RPOSource RPOSource `json:"rpoSource,omitempty"`
 
@@ -192,6 +199,26 @@ type DrillStatus struct {
 	Message string `json:"message,omitempty"`
 }
 
+// ResolvedVolumeSnapshots records the concrete CSI VolumeSnapshot names and storage snapshot
+// creation timestamp resolved when the quarantine Cluster started restoring.
+type ResolvedVolumeSnapshots struct {
+	// storage is the resolved PGDATA VolumeSnapshot name.
+	// +optional
+	Storage string `json:"storage,omitempty"`
+
+	// walStorage is the resolved PG_WAL VolumeSnapshot name, when configured.
+	// +optional
+	WalStorage string `json:"walStorage,omitempty"`
+
+	// tablespaceStorage maps PostgreSQL tablespace names to resolved VolumeSnapshot names.
+	// +optional
+	TablespaceStorage map[string]string `json:"tablespaceStorage,omitempty"`
+
+	// creationTime is the CSI-reported status.creationTime of the resolved storage VolumeSnapshot.
+	// +optional
+	CreationTime *metav1.Time `json:"creationTime,omitempty"`
+}
+
 // RecoveryRunStatus defines the observed state of RecoveryRun.
 type RecoveryRunStatus struct {
 	// observedGeneration is the latest spec generation processed by the controller.
@@ -218,6 +245,14 @@ type RecoveryRunStatus struct {
 	// +optional
 	RecoveryStartedAt *metav1.Time `json:"recoveryStartedAt,omitempty"`
 
+	// effectiveTargetTime records the concrete UTC PITR target timestamp resolved from targetTimeOffset.
+	// +optional
+	EffectiveTargetTime *metav1.Time `json:"effectiveTargetTime,omitempty"`
+
+	// volumeSnapshots records the concrete CSI VolumeSnapshot names and creationTime resolved for this run.
+	// +optional
+	VolumeSnapshots *ResolvedVolumeSnapshots `json:"volumeSnapshots,omitempty"`
+
 	// recoveryCompletedAt is when the quarantine Cluster became healthy.
 	// +optional
 	RecoveryCompletedAt *metav1.Time `json:"recoveryCompletedAt,omitempty"`
@@ -230,7 +265,7 @@ type RecoveryRunStatus struct {
 	// +optional
 	VerifyCompletedAt *metav1.Time `json:"verifyCompletedAt,omitempty"`
 
-	// recoveryPointTime is the recovered transaction or base backup timestamp.
+	// recoveryPointTime is the recovered Transaction, BaseBackup, or VolumeSnapshot status.creationTime timestamp.
 	// +optional
 	RecoveryPointTime *metav1.Time `json:"recoveryPointTime,omitempty"`
 
