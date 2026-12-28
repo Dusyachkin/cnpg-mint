@@ -42,7 +42,7 @@ helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
 Helm installs manifests from `crds/` only on initial `helm install` and **does not** upgrade or patch existing CustomResourceDefinitions during `helm upgrade`. Before running `helm upgrade` to a newer `v1alpha1` release, apply the updated CRDs with Server-Side Apply:
 
 ```bash
-helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.2 \
+helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.3 \
   | kubectl apply --server-side --force-conflicts -f -
 ```
 
@@ -54,7 +54,7 @@ helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.2 \
 > 1. **Use a two-step commit:** bump `targetRevision` and let ArgoCD sync the updated CRDs first, then commit the `RecoveryPolicy` / `RecoveryRun` changes using the new fields; or
 > 2. **Pre-apply the updated CRDs** out-of-band with `kubectl apply --server-side --force-conflicts` prior to pushing the combined commit.
 
-### Upgrading from `v0.2.2` (Upcoming Release)
+### Upgrading from `v0.2.2`
 
 1. **Apply updated CRDs first** via Server-Side Apply (adds `recoveryTarget.targetTimeOffset`, `source.volumeSnapshots`, `RecoveryRun.spec.volumeSnapshots`, `recovery.{walStorageSize,walStorageClassName,tablespaces}`, `rpoSource: VolumeSnapshot`, `RecoveryRun.status.effectiveTargetTime`, and `RecoveryRun.status.volumeSnapshots`). All existing `v0.2.2` `RecoveryPolicy` and `RecoveryRun` resources remain 100% backward-compatible.
 2. **Namespace-scoped `VolumeSnapshot` RBAC:** When `rbac.create: true` (default), the namespace-scoped manager `Role` (`<fullname>-manager-role`) adds read-only `get` and `list` verbs on `snapshot.storage.k8s.io/volumesnapshots` in `.Release.Namespace` (no `ClusterRole` permissions on `volumesnapshots`, `volumesnapshotcontents`, or `secrets` are created). If you manage RBAC externally (`rbac.create: false`), add `get;list` on `snapshot.storage.k8s.io/volumesnapshots` to your quarantine `Role` before using `volumeSnapshots`.
@@ -126,7 +126,7 @@ spec:
   sources:
     - repoURL: ghcr.io/dusyachkin/charts
       chart: cnpg-mint
-      targetRevision: 0.2.2 # Pin to the target chart version
+      targetRevision: 0.2.3 # Pin to the target chart version
       helm:
         releaseName: cnpg-mint
         valueFiles:

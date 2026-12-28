@@ -2,8 +2,8 @@ apiVersion: v2
 name: cnpg-mint
 description: Automated disaster recovery verification operator for CloudNativePG
 type: application
-version: 0.2.2
-appVersion: "v0.2.2"
+version: 0.2.3
+appVersion: "v0.2.3"
 kubeVersion: ">=1.28.0-0"
 icon: https://raw.githubusercontent.com/Dusyachkin/cnpg-mint/main/assets/icon.svg
 home: https://github.com/Dusyachkin/cnpg-mint
@@ -40,9 +40,9 @@ annotations:
   artifacthub.io/containsSecurityUpdates: "false"
   artifacthub.io/images: |
     - name: cnpg-mint
-      image: ghcr.io/dusyachkin/cnpg-mint:v0.2.2
+      image: ghcr.io/dusyachkin/cnpg-mint:v0.2.3
     - name: cnpg-mint-worker
-      image: ghcr.io/dusyachkin/cnpg-mint-worker:v0.2.2
+      image: ghcr.io/dusyachkin/cnpg-mint-worker:v0.2.3
   artifacthub.io/links: |
     - name: Documentation
       url: https://github.com/Dusyachkin/cnpg-mint#readme
@@ -52,8 +52,8 @@ annotations:
       url: https://github.com/Dusyachkin/cnpg-mint/blob/main/SECURITY.md
   artifacthub.io/changes: |
     - kind: added
-      description: Added OpenShift restricted-v2 arbitrary UID compatibility and configurable quarantineNetworkPolicies.dnsPorts (supporting port 5353 for openshift-dns)
+      description: Added rolling PITR lookback drill targets (recoveryTarget.targetTimeOffset) with idempotent effectiveTargetTime anchoring and target-relative RPO/SLA evaluation
     - kind: added
-      description: Added two-tier Kind E2E test suites (fast PR worker verification + arbitrary UID checks and full CloudNativePG + barman-cloud + S3 DR drill validation)
-    - kind: fixed
-      description: Templated metrics.prometheusRule.staleGraceSeconds into the Helm Grafana dashboard ConfigMap Overdue Drills panel threshold
+      description: Added pure cold and hybrid CSI VolumeSnapshot recovery sources (static name and dynamic label selector with cnpg.io/backupName/groupByLabel pairing, dedicated WAL/tablespace PVCs, and rpoSource VolumeSnapshot)
+    - kind: added
+      description: Added ready-to-use pure/hybrid CSI VolumeSnapshot and pgBackRest CNPG-I plugin recovery manifests and namespace-scoped volumesnapshots get/list RBAC

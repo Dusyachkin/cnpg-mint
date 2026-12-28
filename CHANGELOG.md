@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-28
+
+> [!IMPORTANT]
+> **Upgrade Notes (`v0.2.2` -> `v0.2.3`)**
+> - Apply the updated CRDs with Server-Side Apply before upgrading the Helm release:
+>   ```bash
+>   helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.3 \
+>     | kubectl apply --server-side --force-conflicts -f -
+>   ```
+> - **Single multi-source ArgoCD `Application`:** Do not bump `targetRevision: 0.2.3` and adopt new `v0.2.3` CRD fields (`targetTimeOffset`, `volumeSnapshots`, `walStorageSize`, `tablespaces`) in the same Git commit — sync the chart/CRDs first (two-step commit) or pre-apply the CRDs via `kubectl apply --server-side --force-conflicts` to avoid `ComparisonError: field not declared in schema`.
+> - **Namespace-scoped `VolumeSnapshot` RBAC:** The quarantine manager `Role` adds read-only `get` and `list` verbs on `snapshot.storage.k8s.io/volumesnapshots` (no `ClusterRole` permissions on `volumesnapshots`, `volumesnapshotcontents`, or `secrets`).
+> - All existing `v0.2.x` `RecoveryPolicy` and `RecoveryRun` resources remain 100% backward-compatible.
+
 ### Added
 
 - Rolling Point-In-Time Recovery (PITR) drill target `recoveryTarget.targetTimeOffset` (`metav1.Duration > 0s`, mutually exclusive with `targetTime`, `targetLSN`, `targetName`, and `targetXID`, and combinable with `backupID` and `exclusive`) anchored idempotently to `RecoveryRun.status.recoveryStartedAt` and persisted in `RecoveryRun.status.effectiveTargetTime` without granting `cnpg-mint` S3 credentials.
@@ -205,7 +218,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial release of `cnpg-mint` and `cnpg-mint-worker`: `RecoveryPolicy` and `RecoveryRun` CRDs (`v1alpha1`), CloudNativePG `barmanObjectStore` and CNPG-I plugin recovery in quarantine, `pg_amcheck` + fail-closed read-only SQL assertions, RTO/RPO measurement, Prometheus collector, Reaper, quarantine `NetworkPolicy` bundle, and OCI Helm chart with SLSA provenance attestations.
 
-[Unreleased]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.5...v0.2.0
