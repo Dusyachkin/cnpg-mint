@@ -84,16 +84,32 @@ func (r *RecoveryRunReconciler) readVerifyWorkerResult(
 	}, nil
 }
 
-func applyBaseBackupRPOFallback(run *v1alpha1.RecoveryRun, baseBackupTime *time.Time, recoveryStart time.Time) {
+func applyBaseBackupRPOFallback(run *v1alpha1.RecoveryRun, baseBackupTime *time.Time, rpoAnchor time.Time) {
 	if run.Status.Drill == nil {
 		run.Status.Drill = &v1alpha1.DrillStatus{}
 	}
 	if run.Status.Drill.RPOSeconds == nil && baseBackupTime != nil && !baseBackupTime.IsZero() {
 		bbUTC := baseBackupTime.UTC()
 		run.Status.RecoveryPointTime = &metav1.Time{Time: bbUTC}
-		rpoSec := max(int64(0), int64(recoveryStart.Sub(bbUTC).Seconds()))
+		rpoSec := max(int64(0), int64(rpoAnchor.Sub(bbUTC).Seconds()))
 		run.Status.Drill.RPOSeconds = &rpoSec
 		run.Status.Drill.RPOSource = v1alpha1.RPOSourceBaseBackup
+	}
+}
+
+func applyVolumeSnapshotRPOFallback(run *v1alpha1.RecoveryRun, rpoAnchor time.Time) {
+	if run.Status.Drill == nil {
+		run.Status.Drill = &v1alpha1.DrillStatus{}
+	}
+	if run.Status.Drill.RPOSeconds == nil &&
+		run.Status.VolumeSnapshots != nil &&
+		run.Status.VolumeSnapshots.CreationTime != nil &&
+		!run.Status.VolumeSnapshots.CreationTime.IsZero() {
+		snapUTC := run.Status.VolumeSnapshots.CreationTime.UTC()
+		run.Status.RecoveryPointTime = &metav1.Time{Time: snapUTC}
+		rpoSec := max(int64(0), int64(rpoAnchor.Sub(snapUTC).Seconds()))
+		run.Status.Drill.RPOSeconds = &rpoSec
+		run.Status.Drill.RPOSource = v1alpha1.RPOSourceVolumeSnapshot
 	}
 }
 

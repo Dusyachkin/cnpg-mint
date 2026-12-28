@@ -75,16 +75,23 @@ func (r *RecoveryRunReconciler) captureEarlyRecoveryPoint(
 	return true, ctrl.Result{RequeueAfter: activePollInterval}, nil
 }
 
+func rpoAnchorTime(run *v1alpha1.RecoveryRun, recoveryStart time.Time) time.Time {
+	if run != nil && run.Status.EffectiveTargetTime != nil && !run.Status.EffectiveTargetTime.IsZero() {
+		return run.Status.EffectiveTargetTime.UTC()
+	}
+	return recoveryStart
+}
+
 func (r *RecoveryRunReconciler) resolveRPOSeconds(
 	ctx context.Context,
 	run *v1alpha1.RecoveryRun,
-	recoveryStart time.Time,
+	rpoAnchor time.Time,
 ) (*int64, bool) {
 	wasEarlyFalse := meta.IsStatusConditionFalse(run.Status.Conditions, conditionRPOLogRead)
 	wasEarlyTrue := meta.IsStatusConditionTrue(run.Status.Conditions, conditionRPOLogRead)
 
 	if run.Status.RecoveryPointTime != nil && !run.Status.RecoveryPointTime.IsZero() {
-		rpoSec := max(int64(0), int64(recoveryStart.Sub(run.Status.RecoveryPointTime.UTC()).Seconds()))
+		rpoSec := max(int64(0), int64(rpoAnchor.Sub(run.Status.RecoveryPointTime.UTC()).Seconds()))
 		return &rpoSec, false
 	}
 
@@ -97,7 +104,7 @@ func (r *RecoveryRunReconciler) resolveRPOSeconds(
 	if found {
 		tsUTC := ts.UTC()
 		run.Status.RecoveryPointTime = &metav1.Time{Time: tsUTC}
-		rpoSec := max(int64(0), int64(recoveryStart.Sub(tsUTC).Seconds()))
+		rpoSec := max(int64(0), int64(rpoAnchor.Sub(tsUTC).Seconds()))
 		return &rpoSec, false
 	}
 
@@ -106,7 +113,7 @@ func (r *RecoveryRunReconciler) resolveRPOSeconds(
 	if found {
 		tsUTC := ts.UTC()
 		run.Status.RecoveryPointTime = &metav1.Time{Time: tsUTC}
-		rpoSec := max(int64(0), int64(recoveryStart.Sub(tsUTC).Seconds()))
+		rpoSec := max(int64(0), int64(rpoAnchor.Sub(tsUTC).Seconds()))
 		return &rpoSec, false
 	}
 	if attemptedFull {

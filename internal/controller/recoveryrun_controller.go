@@ -67,6 +67,7 @@ type RecoveryRunReconciler struct {
 // +kubebuilder:rbac:groups=cnpg-mint.io,namespace=cnpg-mint-quarantine,resources=recoveryruns/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=cnpg-mint.io,namespace=cnpg-mint-quarantine,resources=recoveryruns/finalizers,verbs=update
 // +kubebuilder:rbac:groups=postgresql.cnpg.io,namespace=cnpg-mint-quarantine,resources=clusters,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,namespace=cnpg-mint-quarantine,resources=volumesnapshots,verbs=get;list
 // +kubebuilder:rbac:groups=batch,namespace=cnpg-mint-quarantine,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",namespace=cnpg-mint-quarantine,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",namespace=cnpg-mint-quarantine,resources=pods/log,verbs=get
@@ -191,8 +192,6 @@ func (r *RecoveryRunReconciler) reconcileQueued(
 	run *v1alpha1.RecoveryRun,
 	now time.Time,
 ) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	var policy v1alpha1.RecoveryPolicy
 	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.PolicyRef.Name}, &policy); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -220,39 +219,195 @@ func (r *RecoveryRunReconciler) reconcileQueued(
 		return ctrl.Result{RequeueAfter: queuePollInterval}, nil
 	}
 
+	return r.startRestoreFromQueue(ctx, run, &policy, now)
+}
+
+func (r *RecoveryRunReconciler) startRestoreFromQueue(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	policy *v1alpha1.RecoveryPolicy,
+	now time.Time,
+) (ctrl.Result, error) {
 	clusterName := run.Status.ClusterName
 	if clusterName == "" {
 		clusterName = naming.ClusterName(policy.Name, run.Name)
 	}
 
-	cluster, err := cnpg.BuildQuarantineCluster(&policy, run, clusterName)
+	prevRecoveryStartedAt := run.Status.RecoveryStartedAt
+	prevEffectiveTargetTime := run.Status.EffectiveTargetTime
+	prevVolumeSnapshots := run.Status.VolumeSnapshots
+	restorePreStartStatus := func() {
+		run.Status.RecoveryStartedAt = prevRecoveryStartedAt
+		run.Status.EffectiveTargetTime = prevEffectiveTargetTime
+		run.Status.VolumeSnapshots = prevVolumeSnapshots
+	}
+
+	hadRecoveryStartedAt := run.Status.RecoveryStartedAt != nil && !run.Status.RecoveryStartedAt.IsZero()
+	recoveryStartedAt := now.Truncate(time.Second).UTC()
+	if hadRecoveryStartedAt {
+		recoveryStartedAt = run.Status.RecoveryStartedAt.UTC()
+	}
+	effTarget := effectiveRecoveryTarget(policy, run)
+	effVS := effectiveVolumeSnapshots(policy, run)
+
+	resolveEffectiveTargetTime(run, effTarget, recoveryStartedAt)
+	maxSnapshotCreationTime := resolveMaxSnapshotCreationTime(run, effTarget)
+
+	resolvedVS, handled, res, err := r.resolveQueuedVolumeSnapshots(
+		ctx, run, clusterName, effTarget, effVS, maxSnapshotCreationTime,
+		hadRecoveryStartedAt, recoveryStartedAt, now, restorePreStartStatus,
+	)
+	if handled || err != nil {
+		return res, err
+	}
+
+	applyQueuedAnchors(run, effTarget, effVS, resolvedVS, recoveryStartedAt)
+
+	cluster, err := cnpg.BuildQuarantineCluster(policy, run, clusterName)
 	if err != nil {
+		restorePreStartStatus()
 		return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed,
 			fmt.Sprintf("Failed to build quarantine Cluster: %v", err), now)
 	}
 	if err := ctrl.SetControllerReference(run, cluster, r.Scheme); err != nil {
+		restorePreStartStatus()
 		return ctrl.Result{}, err
 	}
-	recoveryStartedAt := now
+
+	return r.createOrAdoptQuarantineCluster(
+		ctx, run, cluster, clusterName, effTarget, effVS, hadRecoveryStartedAt, recoveryStartedAt, now, restorePreStartStatus,
+	)
+}
+
+func (r *RecoveryRunReconciler) resolveQueuedVolumeSnapshots(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	clusterName string,
+	effTarget *v1alpha1.RecoveryTargetSpec,
+	effVS *v1alpha1.VolumeSnapshotsSource,
+	maxSnapshotCreationTime *time.Time,
+	hadRecoveryStartedAt bool,
+	recoveryStartedAt, now time.Time,
+	restorePreStartStatus func(),
+) (*v1alpha1.ResolvedVolumeSnapshots, bool, ctrl.Result, error) {
+	if effVS == nil {
+		return nil, false, ctrl.Result{}, nil
+	}
+	resolvedVS, permanentErr, err := r.resolveVolumeSnapshots(ctx, run, effVS, maxSnapshotCreationTime)
+	if permanentErr {
+		var existingCluster cnpgv1.Cluster
+		if getErr := r.reader().Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: clusterName}, &existingCluster); getErr == nil {
+			recoveryStartedAt = r.applyExistingClusterAnchors(
+				ctx, run, &existingCluster, effTarget, effVS, hadRecoveryStartedAt, recoveryStartedAt,
+			)
+			res, finishErr := r.completeQueuedToRestoring(ctx, run, clusterName, recoveryStartedAt, now)
+			return nil, true, res, finishErr
+		} else if !apierrors.IsNotFound(getErr) {
+			restorePreStartStatus()
+			return nil, true, ctrl.Result{}, getErr
+		}
+		restorePreStartStatus()
+		res, failErr := r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed,
+			fmt.Sprintf("Failed to resolve VolumeSnapshots: %v", err), now)
+		return nil, true, res, failErr
+	}
+	if err != nil {
+		restorePreStartStatus()
+		return nil, true, ctrl.Result{}, err
+	}
+	return resolvedVS, false, ctrl.Result{}, nil
+}
+
+func resolveEffectiveTargetTime(
+	run *v1alpha1.RecoveryRun,
+	effTarget *v1alpha1.RecoveryTargetSpec,
+	recoveryStartedAt time.Time,
+) {
+	if effTarget != nil && effTarget.TargetTimeOffset != nil && effTarget.TargetTimeOffset.Duration > 0 {
+		if run.Status.EffectiveTargetTime == nil || run.Status.EffectiveTargetTime.IsZero() {
+			effTime := recoveryStartedAt.Add(-effTarget.TargetTimeOffset.Duration).Truncate(time.Second).UTC()
+			run.Status.EffectiveTargetTime = &metav1.Time{Time: effTime}
+		}
+	}
+}
+
+func resolveMaxSnapshotCreationTime(
+	run *v1alpha1.RecoveryRun,
+	effTarget *v1alpha1.RecoveryTargetSpec,
+) *time.Time {
+	if run.Status.EffectiveTargetTime != nil && !run.Status.EffectiveTargetTime.IsZero() {
+		t := run.Status.EffectiveTargetTime.UTC()
+		return &t
+	}
+	if effTarget != nil && effTarget.TargetTime != "" {
+		if t, ok := parseRecoveryTargetTimestamp(effTarget.TargetTime); ok {
+			return &t
+		}
+	}
+	return nil
+}
+
+func applyQueuedAnchors(
+	run *v1alpha1.RecoveryRun,
+	effTarget *v1alpha1.RecoveryTargetSpec,
+	effVS *v1alpha1.VolumeSnapshotsSource,
+	resolvedVS *v1alpha1.ResolvedVolumeSnapshots,
+	recoveryStartedAt time.Time,
+) {
+	run.Status.RecoveryStartedAt = &metav1.Time{Time: recoveryStartedAt}
+	resolveEffectiveTargetTime(run, effTarget, recoveryStartedAt)
+	if effVS != nil {
+		run.Status.VolumeSnapshots = resolvedVS
+	}
+}
+
+func (r *RecoveryRunReconciler) createOrAdoptQuarantineCluster(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	cluster *cnpgv1.Cluster,
+	clusterName string,
+	effTarget *v1alpha1.RecoveryTargetSpec,
+	effVS *v1alpha1.VolumeSnapshotsSource,
+	hadRecoveryStartedAt bool,
+	recoveryStartedAt, now time.Time,
+	restorePreStartStatus func(),
+) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
 	if err := r.Create(ctx, cluster); err != nil {
 		switch {
 		case apierrors.IsAlreadyExists(err):
-			var existing cnpgv1.Cluster
-			if getErr := r.reader().Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: clusterName}, &existing); getErr == nil && !existing.CreationTimestamp.IsZero() {
-				recoveryStartedAt = existing.CreationTimestamp.UTC()
+			var existingCluster cnpgv1.Cluster
+			if getErr := r.reader().Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: clusterName}, &existingCluster); getErr != nil {
+				restorePreStartStatus()
+				return ctrl.Result{}, getErr
 			}
+			recoveryStartedAt = r.applyExistingClusterAnchors(
+				ctx, run, &existingCluster, effTarget, effVS, hadRecoveryStartedAt, recoveryStartedAt,
+			)
 		case apierrors.IsInvalid(err) || apierrors.IsBadRequest(err):
 			log.Error(err, "Quarantine Cluster rejected by API server", "cluster", clusterName, "run", run.Name)
+			restorePreStartStatus()
 			return r.transitionToCleaningUp(ctx, run, v1alpha1.RecoveryRunPhaseFailed,
 				fmt.Sprintf("Quarantine Cluster rejected by API server (%s)", apierrors.ReasonForError(err)), now)
 		default:
 			log.Error(err, "Failed to create quarantine Cluster", "cluster", clusterName)
+			restorePreStartStatus()
 			return ctrl.Result{}, err
 		}
 	} else {
 		log.Info("Created quarantine Cluster", "cluster", clusterName, "run", run.Name)
 	}
 
+	return r.completeQueuedToRestoring(ctx, run, clusterName, recoveryStartedAt, now)
+}
+
+func (r *RecoveryRunReconciler) completeQueuedToRestoring(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	clusterName string,
+	recoveryStartedAt, now time.Time,
+) (ctrl.Result, error) {
 	run.Status.ObservedGeneration = run.Generation
 	run.Status.ClusterName = clusterName
 	run.Status.Phase = v1alpha1.RecoveryRunPhaseRestoring
@@ -270,6 +425,57 @@ func (r *RecoveryRunReconciler) reconcileQueued(
 	recordEvent(r.Recorder, run, nil, corev1.EventTypeNormal, eventReasonRecoveryStarted, eventActionRestore,
 		"Created quarantine Cluster %s and started recovery", clusterName)
 	return ctrl.Result{RequeueAfter: activePollInterval}, nil
+}
+
+func (r *RecoveryRunReconciler) applyExistingClusterAnchors(
+	ctx context.Context,
+	run *v1alpha1.RecoveryRun,
+	existing *cnpgv1.Cluster,
+	effTarget *v1alpha1.RecoveryTargetSpec,
+	effVS *v1alpha1.VolumeSnapshotsSource,
+	hadRecoveryStartedAt bool,
+	recoveryStartedAt time.Time,
+) time.Time {
+	recoveredAnchorFromTarget := false
+	if effTarget != nil && effTarget.TargetTimeOffset != nil && effTarget.TargetTimeOffset.Duration > 0 &&
+		existing.Spec.Bootstrap != nil && existing.Spec.Bootstrap.Recovery != nil &&
+		existing.Spec.Bootstrap.Recovery.RecoveryTarget != nil {
+		if parsedTarget, parseErr := time.Parse(time.RFC3339, existing.Spec.Bootstrap.Recovery.RecoveryTarget.TargetTime); parseErr == nil {
+			pt := parsedTarget.UTC()
+			run.Status.EffectiveTargetTime = &metav1.Time{Time: pt}
+			if !hadRecoveryStartedAt {
+				recoveryStartedAt = pt.Add(effTarget.TargetTimeOffset.Duration).Truncate(time.Second).UTC()
+			}
+			recoveredAnchorFromTarget = true
+		}
+	}
+	if !recoveredAnchorFromTarget && !hadRecoveryStartedAt && !existing.CreationTimestamp.IsZero() {
+		recoveryStartedAt = existing.CreationTimestamp.UTC()
+	}
+	if effVS != nil {
+		r.syncVolumeSnapshotsFromExistingCluster(ctx, run, existing)
+	}
+	return recoveryStartedAt
+}
+
+func effectiveRecoveryTarget(policy *v1alpha1.RecoveryPolicy, run *v1alpha1.RecoveryRun) *v1alpha1.RecoveryTargetSpec {
+	if run != nil && run.Spec.RecoveryTarget != nil {
+		return run.Spec.RecoveryTarget
+	}
+	if policy != nil {
+		return policy.Spec.Source.RecoveryTarget
+	}
+	return nil
+}
+
+func effectiveVolumeSnapshots(policy *v1alpha1.RecoveryPolicy, run *v1alpha1.RecoveryRun) *v1alpha1.VolumeSnapshotsSource {
+	if run != nil && run.Spec.VolumeSnapshots != nil {
+		return run.Spec.VolumeSnapshots
+	}
+	if policy != nil {
+		return policy.Spec.Source.VolumeSnapshots
+	}
+	return nil
 }
 
 func (r *RecoveryRunReconciler) reconcileRestoring(
@@ -327,7 +533,8 @@ func (r *RecoveryRunReconciler) finishRestoringHealthyCluster(
 	log := logf.FromContext(ctx)
 
 	rtoSeconds := max(int64(0), int64(now.Sub(recoveryStart).Seconds()))
-	rpoSeconds, rpoLogReadFailed := r.resolveRPOSeconds(ctx, run, recoveryStart)
+	rpoAnchor := rpoAnchorTime(run, recoveryStart)
+	rpoSeconds, rpoLogReadFailed := r.resolveRPOSeconds(ctx, run, rpoAnchor)
 	setRPOLogReadCondition(run, rpoLogReadFailed)
 
 	run.Status.RecoveryCompletedAt = &metav1.Time{Time: now}
@@ -340,6 +547,7 @@ func (r *RecoveryRunReconciler) finishRestoringHealthyCluster(
 	}
 
 	if run.Spec.SkipVerify {
+		applyVolumeSnapshotRPOFallback(run, rpoAnchor)
 		msg := "Recovery succeeded (verification skipped)"
 		run.Status.Drill.Passed = true
 		run.Status.Drill.Message = msg
@@ -351,8 +559,9 @@ func (r *RecoveryRunReconciler) finishRestoringHealthyCluster(
 	}
 
 	if !policy.Spec.Verify.IsEnabled() {
-		skipRPOThreshold := run.Spec.RecoveryTarget != nil
-		passed, msg := checkThresholds(policy.Spec.Verify, rtoSeconds, rpoSeconds, rpoLogReadFailed, skipRPOThreshold)
+		applyVolumeSnapshotRPOFallback(run, rpoAnchor)
+		skipRPOThreshold := run.Spec.RecoveryTarget != nil || run.Spec.VolumeSnapshots != nil
+		passed, msg := checkThresholds(policy.Spec.Verify, rtoSeconds, run.Status.Drill.RPOSeconds, rpoLogReadFailed, skipRPOThreshold)
 		if passed {
 			msg = "Recovery succeeded (verification disabled)"
 		}
@@ -475,7 +684,9 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 	if run.Status.Drill == nil {
 		run.Status.Drill = &v1alpha1.DrillStatus{}
 	}
-	applyBaseBackupRPOFallback(run, workerRes.BaseBackupTime, recoveryStart)
+	rpoAnchor := rpoAnchorTime(run, recoveryStart)
+	applyBaseBackupRPOFallback(run, workerRes.BaseBackupTime, rpoAnchor)
+	applyVolumeSnapshotRPOFallback(run, rpoAnchor)
 	run.Status.Drill.AmcheckPassed = new(workerRes.AmcheckPassed)
 	run.Status.Drill.AmcheckDurationMillis = workerRes.AmcheckDurationMillis
 	run.Status.Drill.SchemaCheckPassed = workerRes.SchemaCheckPassed
@@ -490,7 +701,7 @@ func (r *RecoveryRunReconciler) reconcileVerifying(
 		rtoSec = *run.Status.Drill.RTOSeconds
 	}
 	rpoLogReadFailed := meta.IsStatusConditionFalse(run.Status.Conditions, conditionRPOLogRead)
-	skipRPOThreshold := run.Spec.RecoveryTarget != nil
+	skipRPOThreshold := run.Spec.RecoveryTarget != nil || run.Spec.VolumeSnapshots != nil
 	threshPassed, threshMsg := checkThresholds(policy.Spec.Verify, rtoSec, run.Status.Drill.RPOSeconds, rpoLogReadFailed, skipRPOThreshold)
 
 	overallPassed := workerRes.Passed && threshPassed

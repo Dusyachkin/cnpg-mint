@@ -68,6 +68,15 @@ func createTestNamespace(prefix string) string {
 	return ns.Name
 }
 
+const (
+	testObjectStoreName = "prod-ro-store"
+	testServerName      = "prod-pg"
+	testPVCRoleLabel    = "cnpg.io/pvcRole"
+	testPVCRolePGData   = "PG_DATA"
+	testPVCRolePGWal    = "PG_WAL"
+	testAppLabel        = "app"
+)
+
 func newTestPolicy(namespace, name, schedule string) *v1alpha1.RecoveryPolicy {
 	return &v1alpha1.RecoveryPolicy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -79,8 +88,8 @@ func newTestPolicy(namespace, name, schedule string) *v1alpha1.RecoveryPolicy {
 			ConcurrencyPolicy: v1alpha1.ForbidConcurrent,
 			Source: v1alpha1.SourceSpec{
 				BarmanObjectStore: &v1alpha1.BarmanObjectStoreSource{
-					ObjectStoreName: "prod-ro-store",
-					ServerName:      "prod-pg",
+					ObjectStoreName: testObjectStoreName,
+					ServerName:      testServerName,
 				},
 			},
 			Recovery: v1alpha1.RecoverySpec{
@@ -856,7 +865,7 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		Expect(policy.Status.LastDrill.RunName).To(Equal("scheduled-succ-1"))
 		Expect(policy.Status.LastDrill.RPOSource).To(Equal(v1alpha1.RPOSourceTransaction))
 
-		By("ignoring newer forensic RecoveryRuns with recoveryTarget, skipVerify, or keepClusterFor overrides")
+		By("ignoring newer forensic RecoveryRuns with recoveryTarget, volumeSnapshots, skipVerify, or keepClusterFor overrides")
 		createCompletedRun(
 			"forensic-target-fail",
 			v1alpha1.RecoveryRunSpec{
@@ -869,6 +878,36 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 			86400,
 			v1alpha1.RPOSourceTransaction,
 			"Forensic PITR failed",
+		)
+		createCompletedRun(
+			"forensic-offset-fail",
+			v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+				RecoveryTarget: &v1alpha1.RecoveryTargetSpec{
+					TargetTimeOffset: &metav1.Duration{Duration: 2 * time.Hour},
+				},
+			},
+			v1alpha1.RecoveryRunPhaseFailed,
+			t0.Add(15*time.Minute),
+			45,
+			1800,
+			v1alpha1.RPOSourceTransaction,
+			"Forensic rolling offset failed",
+		)
+		createCompletedRun(
+			"forensic-volumesnapshot-fail",
+			v1alpha1.RecoveryRunSpec{
+				PolicyRef: corev1.LocalObjectReference{Name: policy.Name},
+				VolumeSnapshots: &v1alpha1.VolumeSnapshotsSource{
+					Storage: v1alpha1.VolumeSnapshotRef{Name: "manual-snap-1"},
+				},
+			},
+			v1alpha1.RecoveryRunPhaseFailed,
+			t0.Add(18*time.Minute),
+			40,
+			7200,
+			v1alpha1.RPOSourceVolumeSnapshot,
+			"Forensic snapshot override failed",
 		)
 		createCompletedRun(
 			"forensic-skipverify-succ",
@@ -930,6 +969,30 @@ var _ = Describe("RecoveryPolicy Controller", func() {
 		Expect(policy.Status.LastDrill.RPOSource).To(Equal(v1alpha1.RPOSourceBaseBackup))
 		Expect(policy.Status.LastDrill.RPOSeconds).To(Equal(new(int64(3600))))
 		Expect(policy.Status.LastDrill.LastSuccessAt.UTC()).To(Equal(tManual))
+
+		By("updating LastDrill with RPOSourceVolumeSnapshot when a pure CSI snapshot policy drill completes")
+		tSnapshot := t0.Add(50 * time.Minute)
+		createCompletedRun(
+			"scheduled-snapshot-run",
+			v1alpha1.RecoveryRunSpec{PolicyRef: corev1.LocalObjectReference{Name: policy.Name}},
+			v1alpha1.RecoveryRunPhaseSucceeded,
+			tSnapshot,
+			19,
+			900,
+			v1alpha1.RPOSourceVolumeSnapshot,
+			"Snapshot drill passed",
+		)
+
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, policy)).To(Succeed())
+		Expect(policy.Status.LastDrill).NotTo(BeNil())
+		Expect(policy.Status.LastDrill.RunName).To(Equal("scheduled-snapshot-run"))
+		Expect(policy.Status.LastDrill.Passed).To(BeTrue())
+		Expect(policy.Status.LastDrill.RPOSource).To(Equal(v1alpha1.RPOSourceVolumeSnapshot))
+		Expect(policy.Status.LastDrill.RPOSeconds).To(Equal(new(int64(900))))
+		Expect(policy.Status.LastDrill.LastSuccessAt.UTC()).To(Equal(tSnapshot))
 	})
 
 	It("preserves Succeeded forensic runs before RetainUntil and buckets expired forensic pruning separately from scheduled drills", func() {
