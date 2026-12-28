@@ -42,11 +42,16 @@ helm upgrade --install cnpg-mint oci://ghcr.io/dusyachkin/charts/cnpg-mint \
 Helm installs manifests from `crds/` only on initial `helm install` and **does not** upgrade or patch existing CustomResourceDefinitions during `helm upgrade`. Before running `helm upgrade` to a newer `v1alpha1` release, apply the updated CRDs with Server-Side Apply:
 
 ```bash
-helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.1 \
+helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.2 \
   | kubectl apply --server-side --force-conflicts -f -
 ```
 
 > **Note:** `--force-conflicts` transfers field ownership cleanly if the CRDs were previously installed with client-side `helm install` or `kubectl apply`. If you deploy via ArgoCD, add `ServerSideApply=true` to `spec.syncPolicy.syncOptions` so ArgoCD applies `crds/` updates during sync without hitting the 262 KiB `last-applied-configuration` annotation limit. In a single multi-source ArgoCD `Application` that manages both the chart and `RecoveryPolicy` manifests, do **not** bump the chart version to a release with new CRD fields and use those fields in `RecoveryPolicy` in the same commit — ArgoCD validates manifests against the cluster's current CRD schema before applying updates (failing with `ComparisonError: field not declared in schema`). Either use a two-step commit (bump the chart and sync first, then enable the new fields) or pre-apply the updated CRDs with `kubectl apply --server-side` beforehand.
+
+### Upgrading from `v0.2.1`
+
+- No CRD schema changes in `v0.2.2` — a standard `helm upgrade` is sufficient.
+- **OpenShift (`restricted-v2` SCC):** Verification worker `Job` pods now omit fixed `runAsUser`/`runAsGroup`/`fsGroup` values automatically; if using `quarantineNetworkPolicies.enabled: true` on OpenShift, set `quarantineNetworkPolicies.dnsPorts: [53, 5353]` (see [OpenShift (`restricted-v2` SCC)](#openshift-restricted-v2-scc)).
 
 ### Upgrading from `v0.2.0`
 
@@ -109,7 +114,7 @@ spec:
   sources:
     - repoURL: ghcr.io/dusyachkin/charts
       chart: cnpg-mint
-      targetRevision: 0.2.1 # Pin to the target chart version
+      targetRevision: 0.2.2 # Pin to the target chart version
       helm:
         releaseName: cnpg-mint
         valueFiles:
@@ -263,6 +268,31 @@ quarantineNetworkPolicies:
             app.kubernetes.io/name: rustfs
 ```
 
+## OpenShift (`restricted-v2` SCC)
+
+`cnpg-mint` and `cnpg-mint-worker` work out of the box under OpenShift's default `restricted-v2` Security Context Constraint with zero custom `SecurityContextConstraints` bindings:
+
+- **Arbitrary UID compatibility:** Both the controller `Deployment` and verification worker `Job` pods set `runAsNonRoot: true`, `seccompProfile.type: RuntimeDefault`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, and `capabilities.drop: ["ALL"]` without pinning fixed `runAsUser`, `runAsGroup`, or `fsGroup` IDs. On vanilla Kubernetes (PSS `restricted`), containers run as the image's numeric `USER 65532:65532`; on OpenShift (`restricted-v2`), admission automatically assigns UIDs/GIDs from the project's `MustRunAsRange` allocation.
+- **Quarantine `NetworkPolicy` on OpenShift (OVN-Kubernetes):** OpenShift CoreDNS pods run in `openshift-dns` with label `dns.operator.openshift.io/daemonset-dns: default` and listen on container port `5353` (post-DNAT). When enabling `quarantineNetworkPolicies`, override the DNS and CNPG operator namespace settings:
+
+```yaml
+quarantineNetworkPolicies:
+  enabled: true
+  cnpgSystemNamespace: openshift-operators # or cnpg-system depending on how CloudNativePG was installed
+  dnsNamespace: openshift-dns
+  dnsPodLabels:
+    dns.operator.openshift.io/daemonset-dns: default
+  dnsPorts:
+    - 53
+    - 5353
+  kubeApiServer:
+    cidrs:
+      - 198.51.100.10/32
+  objectStore:
+    cidrs:
+      - 203.0.113.20/32
+```
+
 ## Uninstalling the Chart
 
 ```bash
@@ -337,6 +367,7 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 | `quarantineNetworkPolicies.cnpgSystemNamespace` | Namespace where CloudNativePG operator runs | `cnpg-system` |
 | `quarantineNetworkPolicies.dnsNamespace` | Namespace where cluster DNS pods run | `kube-system` |
 | `quarantineNetworkPolicies.dnsPodLabels` | Label selector for DNS pods | `{"k8s-app": "kube-dns"}` |
+| `quarantineNetworkPolicies.dnsPorts` | Destination DNS ports (UDP and TCP; set `[53, 5353]` on OpenShift `openshift-dns`) | `[53]` |
 | `quarantineNetworkPolicies.kubeApiServer.ports` | Kubernetes API server ports | `[443, 6443]` |
 | `quarantineNetworkPolicies.kubeApiServer.cidrs` | Post-DNAT Kubernetes API server CIDRs | `[]` |
 | `quarantineNetworkPolicies.objectStore.ports` | Object storage egress ports (PG pods only) | `[443]` |

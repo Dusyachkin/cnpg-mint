@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-28
+
+> [!NOTE]
+> **Upgrade Notes (`v0.2.1` -> `v0.2.2`)**
+> - `v0.2.2` introduces no CRD schema changes and is a drop-in Helm/manifest upgrade (`helm upgrade --install ... --version 0.2.2`).
+> - Verification worker `Job` pods now omit hardcoded `runAsUser`/`runAsGroup`/`fsGroup` IDs in `PodSecurityContext` for OpenShift `restricted-v2` SCC compatibility while continuing to run as numeric `USER 65532:65532` under Kubernetes Pod Security Standards `restricted`.
+
+### Added
+
+- OpenShift `restricted-v2` SCC compatibility out of the box: configurable `quarantineNetworkPolicies.dnsPorts` (default `[53]`, supporting `[53, 5353]` for OpenShift `openshift-dns` CoreDNS post-DNAT pods), `root:x:0` group entry in `cnpg-mint-worker`, Helm chart unit tests, and OpenShift deployment documentation.
+- Two-tier Kind E2E test suite:
+  - Fast PR CI suite (`make test-e2e`) verifying `RecoveryPolicy` and `RecoveryRun` reconciliation, real `cnpg-mint-worker` execution over TLS (`pg_amcheck`, `pg_dump --schema-only`, `healthChecks`, read-only SQL assertions, and `backup_label.old` `BaseBackup` RPO fallback), arbitrary OpenShift-style UID (`1000700000:0`) execution, `:8443/metrics` SLA gauges/counters, and finalizer cleanup.
+  - Full DR stack E2E suite (`make test-e2e-full` and `workflow_dispatch` `full_dr` in `.github/workflows/test-e2e.yml`) exercising end-to-end CloudNativePG + `plugin-barman-cloud` backup to in-cluster S3, post-backup WAL archiving, and quarantine restore + verification using strictly read-only S3 credentials (`rpoSource: Transaction`).
+- `e2e` build tag enforcement in `.golangci.yml`, `.github/pull_request_template.md`, Apache-2.0 boilerplate header in `hack/boilerplate.go.txt`, and sanitized multi-database quarantine output examples in `README.md`.
+
+### Changed
+
+- Removed hardcoded `runAsUser`, `runAsGroup`, and `FSGroup` (`65532`) from verification worker `Job` `PodSecurityContext` in `internal/cnpg` so OpenShift `restricted-v2` (`MustRunAsRange`) admission assigns project-scoped arbitrary UIDs without custom SCC bindings.
+- Updated `make deploy` to inject `--worker-image=${WORKER_IMG}` into the controller-manager `Deployment` matching `make build-installer`.
+
+### Fixed
+
+- Templated `metrics.prometheusRule.staleGraceSeconds` into the Helm Grafana dashboard `ConfigMap` `Overdue Drills` panel threshold and documented multi-source ArgoCD CRD upgrade sequencing ([#23](https://github.com/Dusyachkin/cnpg-mint/pull/23)).
+
 ## [0.2.1] - 2026-12-18
 
 > [!IMPORTANT]
@@ -167,7 +191,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial release of `cnpg-mint` and `cnpg-mint-worker`: `RecoveryPolicy` and `RecoveryRun` CRDs (`v1alpha1`), CloudNativePG `barmanObjectStore` and CNPG-I plugin recovery in quarantine, `pg_amcheck` + fail-closed read-only SQL assertions, RTO/RPO measurement, Prometheus collector, Reaper, quarantine `NetworkPolicy` bundle, and OCI Helm chart with SLSA provenance attestations.
 
-[Unreleased]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/Dusyachkin/cnpg-mint/compare/v0.1.4...v0.1.5
