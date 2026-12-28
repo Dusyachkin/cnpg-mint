@@ -65,7 +65,10 @@ var _ = Describe("Manager", Ordered, func() {
 		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
 
 		By("deploying the controller-manager")
-		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
+		cmd = exec.Command("make", "deploy",
+			fmt.Sprintf("IMG=%s", managerImage),
+			fmt.Sprintf("WORKER_IMG=%s", workerImage),
+		)
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
 	})
@@ -74,7 +77,8 @@ var _ = Describe("Manager", Ordered, func() {
 	// and deleting the namespace.
 	AfterAll(func() {
 		By("cleaning up the curl pod for metrics")
-		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace, "--ignore-not-found=true")
+		cmd := exec.Command("kubectl", "delete", "pod",
+			"curl-metrics", "curl-metrics-drill", "-n", namespace, "--ignore-not-found=true")
 		_, _ = utils.Run(cmd)
 
 		By("cleaning up the metrics ClusterRoleBinding")
@@ -277,15 +281,205 @@ var _ = Describe("Manager", Ordered, func() {
 
 		// +kubebuilder:scaffold:e2e-webhooks-checks
 
-		// TODO: Customize the e2e test suite with scenarios specific to your project.
-		// Consider applying sample/CR(s) and check their status and/or verifying
-		// the reconciliation by using the metrics, i.e.:
-		// metricsOutput, err := getMetricsOutput()
-		// Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-		// Expect(metricsOutput).To(ContainSubstring(
-		//    fmt.Sprintf(`controller_runtime_reconcile_total{controller="%s",result="success"} 1`,
-		//    strings.ToLower(<Kind>),
-		// ))
+		It("should reconcile RecoveryPolicy and RecoveryRun with worker verification and arbitrary UID", func() {
+			const (
+				policyName    = "e2e-orders-dr"
+				runName       = "e2e-orders-dr-manual-1"
+				arbUIDJobName = "e2e-arbitrary-uid-verify"
+				pgPassword    = "e2e-quarantine-secret"
+			)
+
+			var clusterName string
+			defer func() {
+				_ = exec.Command("kubectl", "delete", "job", arbUIDJobName,
+					"-n", namespace, "--ignore-not-found=true").Run()
+				_ = exec.Command("kubectl", "delete", "recoveryrun", runName,
+					"-n", namespace, "--ignore-not-found=true").Run()
+				_ = exec.Command("kubectl", "delete", "recoverypolicy", policyName,
+					"-n", namespace, "--ignore-not-found=true").Run()
+				if clusterName != "" {
+					cleanupSimulatedCNPGPrimary(namespace, clusterName)
+				}
+			}()
+
+			By("applying a RecoveryPolicy CR with pg_amcheck, schemaCheck, healthChecks, and SQL assertions")
+			policyYAML := fmt.Sprintf(`apiVersion: cnpg-mint.io/v1alpha1
+kind: RecoveryPolicy
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  source:
+    barmanObjectStore:
+      objectStoreName: e2e-orders-ro-store
+      serverName: orders-pg
+  recovery:
+    imageName: %s
+    storageSize: 1Gi
+  verify:
+    enabled: true
+    rtoThreshold: 10m
+    rpoThreshold: 1h
+    amcheck:
+      mode: btree
+      jobs: 1
+    schemaCheck:
+      enabled: true
+    healthChecks:
+      invalidIndexes: true
+    assertions:
+      - name: orders-seeded
+        database: postgres
+        query: "SELECT EXISTS (SELECT 1 FROM public.e2e_orders WHERE amount = 100)"
+`, policyName, namespace, e2ePostgresImage)
+			Expect(kubectlApplyManifest(policyYAML)).To(Succeed())
+
+			By("verifying RecoveryPolicy reaches ScheduleValid=True with nextScheduleTime")
+			Eventually(func(g Gomega) {
+				schedStatus, err := kubectlGetJSONPath(
+					namespace, "recoverypolicy", policyName,
+					"{.status.conditions[?(@.type=='ScheduleValid')].status}",
+				)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(schedStatus).To(Equal("True"))
+
+				nextSched, err := kubectlGetJSONPath(namespace, "recoverypolicy", policyName, "{.status.nextScheduleTime}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(nextSched).NotTo(BeEmpty())
+			}, time.Minute, time.Second).Should(Succeed())
+
+			By("creating an on-demand RecoveryRun")
+			runYAML := fmt.Sprintf(`apiVersion: cnpg-mint.io/v1alpha1
+kind: RecoveryRun
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  policyRef:
+    name: %s
+`, runName, namespace, policyName)
+			Expect(kubectlApplyManifest(runYAML)).To(Succeed())
+
+			By("waiting for RecoveryRun to add finalizer, enter Restoring, and create the quarantine CNPG Cluster CR")
+			Eventually(func(g Gomega) {
+				finalizers, err := kubectlGetJSONPath(namespace, "recoveryrun", runName, "{.metadata.finalizers}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(finalizers).To(ContainSubstring("cnpg-mint.io/finalizer"))
+
+				phase, err := kubectlGetJSONPath(namespace, "recoveryrun", runName, "{.status.phase}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(phase).To(Equal("Restoring"))
+
+				clusterName, err = kubectlGetJSONPath(namespace, "recoveryrun", runName, "{.status.clusterName}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(clusterName).NotTo(BeEmpty())
+
+				source, err := kubectlGetJSONPath(namespace, "cluster.postgresql.cnpg.io", clusterName,
+					"{.spec.bootstrap.recovery.source}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(source).To(Equal("origin"))
+
+				superuser, err := kubectlGetJSONPath(namespace, "cluster.postgresql.cnpg.io", clusterName,
+					"{.spec.enableSuperuserAccess}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(superuser).To(Equal("true"))
+			}, time.Minute, time.Second).Should(Succeed())
+
+			By("deploying a PSS-restricted TLS PostgreSQL primary fixture for the quarantine Cluster")
+			Expect(deploySimulatedCNPGPrimary(namespace, clusterName, pgPassword)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				ready, err := kubectlGetJSONPath(namespace, "pod", clusterName+"-1",
+					"{.status.conditions[?(@.type=='Ready')].status}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(ready).To(Equal("True"))
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("verifying cnpg-mint-worker succeeds under an arbitrary OpenShift-style UID (1000700000:0)")
+			Expect(runArbitraryUIDWorkerJob(namespace, arbUIDJobName, clusterName)).To(Succeed())
+			Eventually(func(g Gomega) {
+				succeeded, err := kubectlGetJSONPath(namespace, "job", arbUIDJobName, "{.status.succeeded}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(succeeded).To(Equal("1"))
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("marking the quarantine Cluster CR healthy so RecoveryRun transitions through Verifying and CleaningUp")
+			patchCmd := exec.Command("kubectl", "patch", "cluster.postgresql.cnpg.io", clusterName,
+				"-n", namespace,
+				"--subresource=status",
+				"--type=merge",
+				"-p", `{"status":{"phase":"Cluster in healthy state"}}`,
+			)
+			_, err := utils.Run(patchCmd)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("waiting for RecoveryRun to complete verification and reach Succeeded")
+			Eventually(func(g Gomega) {
+				phase, err := kubectlGetJSONPath(namespace, "recoveryrun", runName, "{.status.phase}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(phase).To(Equal("Succeeded"))
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("verifying drill outcomes, BaseBackup RPO fallback, and ephemeral resource cleanup")
+			drillPassed, err := kubectlGetJSONPath(namespace, "recoveryrun", runName, "{.status.drill.passed}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(drillPassed).To(Equal("true"))
+
+			amcheckPassed, err := kubectlGetJSONPath(namespace, "recoveryrun", runName, "{.status.drill.amcheckPassed}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(amcheckPassed).To(Equal("true"))
+
+			schemaPassed, err := kubectlGetJSONPath(namespace, "recoveryrun", runName, "{.status.drill.schemaCheckPassed}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(schemaPassed).To(Equal("true"))
+
+			healthPassed, err := kubectlGetJSONPath(namespace, "recoveryrun", runName, "{.status.drill.healthChecksPassed}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(healthPassed).To(Equal("true"))
+
+			assertPassed, err := kubectlGetJSONPath(namespace, "recoveryrun", runName, "{.status.drill.assertionsPassed}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(assertPassed).To(Equal("true"))
+
+			rpoSource, err := kubectlGetJSONPath(namespace, "recoveryrun", runName, "{.status.drill.rpoSource}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rpoSource).To(Equal("BaseBackup"))
+
+			policyDrillPassed, err := kubectlGetJSONPath(namespace, "recoverypolicy", policyName, "{.status.lastDrill.passed}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(policyDrillPassed).To(Equal("true"))
+
+			Eventually(func(g Gomega) {
+				_, clusterErr := kubectlGetJSONPath(namespace, "cluster.postgresql.cnpg.io", clusterName, "{.metadata.name}")
+				g.Expect(clusterErr).To(HaveOccurred(), "ephemeral Cluster CR should be deleted")
+
+				_, jobErr := kubectlGetJSONPath(namespace, "job", clusterName+"-verify", "{.metadata.name}")
+				g.Expect(jobErr).To(HaveOccurred(), "ephemeral verify Job should be deleted")
+			}, time.Minute, time.Second).Should(Succeed())
+
+			By("verifying Prometheus policy and drill SLA metrics on :8443/metrics")
+			token, err := serviceAccountToken()
+			Expect(err).NotTo(HaveOccurred())
+			metricsSnap := scrapeMetricsEndpoint("curl-metrics-drill", token)
+			Expect(metricsSnap).To(ContainSubstring(fmt.Sprintf(
+				`cnpg_mint_policy_schedule_valid{policy=%q,policy_namespace=%q} 1`, policyName, namespace)))
+			Expect(metricsSnap).To(ContainSubstring(fmt.Sprintf(
+				`cnpg_mint_drill_status{policy=%q,policy_namespace=%q} 1`, policyName, namespace)))
+			Expect(metricsSnap).To(ContainSubstring(fmt.Sprintf(
+				`cnpg_mint_runs_total{phase="Succeeded",policy=%q,policy_namespace=%q,result="succeeded"} 1`,
+				policyName, namespace)))
+
+			By("deleting RecoveryRun and RecoveryPolicy and verifying finalizer cleanup")
+			delRunCmd := exec.Command("kubectl", "delete", "recoveryrun", runName, "-n", namespace, "--wait=true")
+			_, err = utils.Run(delRunCmd)
+			Expect(err).NotTo(HaveOccurred())
+
+			delPolCmd := exec.Command("kubectl", "delete", "recoverypolicy", policyName, "-n", namespace, "--wait=true")
+			_, err = utils.Run(delPolCmd)
+			Expect(err).NotTo(HaveOccurred())
+		})
 	})
 })
 

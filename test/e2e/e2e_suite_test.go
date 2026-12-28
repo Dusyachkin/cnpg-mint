@@ -17,6 +17,8 @@ import (
 var (
 	// managerImage is the manager image to be built and loaded for testing.
 	managerImage = "example.com/cnpg-mint:v0.0.1"
+	// workerImage is the verification worker image to be built and loaded for testing.
+	workerImage = "example.com/cnpg-mint-worker:v0.0.1"
 	// shouldCleanupCertManager tracks whether CertManager was installed by this suite.
 	shouldCleanupCertManager = false
 )
@@ -42,6 +44,15 @@ var _ = BeforeSuite(func() {
 	By("loading the manager image on Kind")
 	err = utils.LoadImageToKindClusterWithName(managerImage)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
+
+	By("building the verification worker image")
+	cmd = exec.Command("make", "docker-build-worker", fmt.Sprintf("WORKER_IMG=%s", workerImage))
+	_, err = utils.Run(cmd)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the worker image")
+
+	By("loading the verification worker image on Kind")
+	err = utils.LoadImageToKindClusterWithName(workerImage)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the worker image into Kind")
 
 	configureKubectlKubeRC()
 	setupCertManager()

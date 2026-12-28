@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      full_dr:
+        description: "Run full CloudNativePG + barman-cloud + S3 DR drill E2E"
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -11,7 +18,7 @@ jobs:
   test-e2e:
     permissions:
       contents: read
-    name: Run on Ubuntu
+    name: Kind E2E Smoke & Worker Suite
     runs-on: ubuntu-latest
     steps:
       - name: Clone the code
@@ -33,7 +40,40 @@ jobs:
       - name: Verify kind installation
         run: kind version
 
-      - name: Running Test e2e
+      - name: Run Kind E2E tests
         run: |
           go mod tidy
           make test-e2e
+
+  test-e2e-full:
+    if: github.event_name == 'workflow_dispatch' && inputs.full_dr == true
+    permissions:
+      contents: read
+    name: Kind Full DR Stack (CNPG + Barman Cloud + S3)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install the latest version of kind
+        run: |
+          curl -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+
+      - name: Verify kind and helm installation
+        run: |
+          kind version
+          helm version
+
+      - name: Run Full DR Stack E2E tests
+        run: |
+          go mod tidy
+          make test-e2e-full
