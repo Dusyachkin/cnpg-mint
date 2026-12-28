@@ -731,3 +731,57 @@ func requireGrafanaDashboardConfigMap(t *testing.T, rendered string) corev1.Conf
 	t.Fatal("expected grafana dashboard ConfigMap to be rendered")
 	return corev1.ConfigMap{}
 }
+
+func TestHelmChart_OpenShiftRestrictedV2AndDNSPorts(t *testing.T) {
+	rendered := renderChart(t,
+		helmSetFlag, "quarantineNetworkPolicies.enabled=true",
+		helmSetFlag, "quarantineNetworkPolicies.dnsNamespace=openshift-dns",
+		"--set-json", `quarantineNetworkPolicies.dnsPodLabels={"dns.operator.openshift.io/daemonset-dns":"default"}`,
+		helmSetFlag, "quarantineNetworkPolicies.dnsPorts[0]=53",
+		helmSetFlag, "quarantineNetworkPolicies.dnsPorts[1]=5353",
+	)
+
+	dep := decodeDeployment(t, rendered)
+	psc := dep.Spec.Template.Spec.SecurityContext
+	if psc == nil || psc.RunAsNonRoot == nil || !*psc.RunAsNonRoot {
+		t.Fatalf("expected Deployment RunAsNonRoot=true, got %+v", psc)
+	}
+	if psc.RunAsUser != nil || psc.RunAsGroup != nil || psc.FSGroup != nil {
+		t.Errorf("expected nil RunAsUser/RunAsGroup/FSGroup for OpenShift restricted-v2, got %+v", psc)
+	}
+
+	policies := decodeNetworkPolicies(t, rendered)
+	for _, name := range []string{pgPolicyName, verifyJobPolicy, managerPolicy} {
+		np, ok := policies[name]
+		if !ok {
+			t.Fatalf("expected NetworkPolicy %s", name)
+		}
+		dnsRule := np.Spec.Egress[0]
+		if len(dnsRule.To) != 1 || dnsRule.To[0].NamespaceSelector == nil ||
+			dnsRule.To[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != "openshift-dns" {
+			t.Errorf("%s DNS namespaceSelector = %+v, want openshift-dns", name, dnsRule.To)
+		}
+		if dnsRule.To[0].PodSelector == nil ||
+			dnsRule.To[0].PodSelector.MatchLabels["dns.operator.openshift.io/daemonset-dns"] != "default" {
+			t.Errorf("%s DNS podSelector = %+v, want OpenShift default daemonset label", name, dnsRule.To)
+		}
+		if len(dnsRule.Ports) != 4 {
+			t.Fatalf("%s DNS ports len = %d, want 4 (UDP/TCP 53 and 5353): %+v", name, len(dnsRule.Ports), dnsRule.Ports)
+		}
+		wantPorts := []struct {
+			proto corev1.Protocol
+			port  int32
+		}{
+			{corev1.ProtocolUDP, 53},
+			{corev1.ProtocolTCP, 53},
+			{corev1.ProtocolUDP, 5353},
+			{corev1.ProtocolTCP, 5353},
+		}
+		for i, want := range wantPorts {
+			got := dnsRule.Ports[i]
+			if got.Protocol == nil || *got.Protocol != want.proto || got.Port == nil || got.Port.IntVal != want.port {
+				t.Errorf("%s DNS port[%d] = %+v, want %s/%d", name, i, got, want.proto, want.port)
+			}
+		}
+	}
+}

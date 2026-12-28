@@ -95,6 +95,24 @@ Effective metrics port name
 {{- end }}
 
 {{/*
+DNS egress ports (UDP and TCP) for quarantine NetworkPolicies
+*/}}
+{{- define "cnpg-mint.dnsEgressPorts" -}}
+{{- $dnsPorts := .Values.quarantineNetworkPolicies.dnsPorts -}}
+{{- if empty $dnsPorts -}}
+{{- $dnsPorts = list 53 -}}
+{{- end -}}
+{{- range $i, $port := $dnsPorts -}}
+{{- if $i }}
+{{ end -}}
+- protocol: UDP
+  port: {{ $port }}
+- protocol: TCP
+  port: {{ $port }}
+{{- end -}}
+{{- end }}
+
+{{/*
 Kubernetes API server egress rule for quarantine NetworkPolicies
 */}}
 {{- define "cnpg-mint.kubeApiServerEgressRule" -}}
