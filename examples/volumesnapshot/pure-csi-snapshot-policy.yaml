@@ -1,0 +1,97 @@
+# Pure cold CSI VolumeSnapshot RecoveryPolicy and optional forensic RecoveryRun override
+# for the cnpg-mint quarantine namespace.
+#
+# Prerequisites:
+# 1. CSI snapshot controller + snapshot CRDs (snapshot.storage.k8s.io/v1) installed in the cluster.
+# 2. VolumeSnapshot objects present in cnpg-mint-quarantine (for example synced from pre-provisioned
+#    read-only VolumeSnapshotContent handles, Velero/VolSync replication, or CNPG cold snapshots).
+#    cnpg-mint uses strictly namespace-scoped get/list permissions on VolumeSnapshots in
+#    cnpg-mint-quarantine and never requires ClusterRole access to VolumeSnapshotContents.
+#
+# How dynamic selector & RPO work for pure cold snapshots:
+# - At Queued -> Restoring time, cnpg-mint lists matching VolumeSnapshots in cnpg-mint-quarantine,
+#   filters strictly to status.readyToUse == true, and selects the newest snapshot by CSI
+#   status.creationTime.
+# - When separate WAL or tablespace VolumeSnapshots also use selector, cnpg-mint automatically pairs
+#   them by the cnpg.io/backupName label whenever present on the selected storage snapshot (or by an
+#   explicit spec.source.volumeSnapshots.groupByLabel key for third-party snapshot tools) so an
+#   in-progress backup never mixes a newer PG_DATA snapshot with an older PG_WAL snapshot.
+# - Cold snapshots taken on fenced/stopped instances do not replay WAL archive transactions or write
+#   backup_label.old. cnpg-mint automatically falls back to VolumeSnapshot.status.creationTime
+#   (rpoSource: VolumeSnapshot) so rpoThreshold, requireRPO, and cnpg_mint_drill_rpo_seconds work
+#   out of the box.
+apiVersion: cnpg-mint.io/v1alpha1
+kind: RecoveryPolicy
+metadata:
+  name: orders-csi-snapshot-dr
+  namespace: cnpg-mint-quarantine
+spec:
+  schedule: "30 2 * * *"
+  concurrencyPolicy: Forbid
+  historyLimit:
+    successful: 5
+    failed: 5
+  source:
+    volumeSnapshots:
+      storage:
+        selector:
+          matchLabels:
+            cnpg.io/cluster: orders-pg
+            cnpg.io/pvcRole: PG_DATA
+      # Optional: uncomment walStorage (and recovery.walStorageSize below) for multi-volume cold
+      # snapshots where production separates PG_DATA and PG_WAL onto dedicated PVCs.
+      # walStorage:
+      #   selector:
+      #     matchLabels:
+      #       cnpg.io/cluster: orders-pg
+      #       cnpg.io/pvcRole: PG_WAL
+      # Optional: override automatic cnpg.io/backupName pairing when using third-party snapshotters.
+      # groupByLabel: velero.io/backup-name
+  recovery:
+    imageName: ghcr.io/cloudnative-pg/postgresql:17.2
+    storageSize: 100Gi
+    # Required when source.volumeSnapshots.walStorage is configured:
+    # walStorageSize: 20Gi
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+  verify:
+    enabled: true
+    rtoThreshold: 10m
+    rpoThreshold: 26h
+    requireRPO: true
+    amcheck:
+      mode: btree
+      jobs: 2
+    healthChecks:
+      invalidIndexes: true
+      dataChecksums: true
+    assertions:
+      - name: orders-non-empty
+        database: orders
+        query: "SELECT EXISTS (SELECT 1 FROM public.orders)"
+  timeouts:
+    queue: 12h
+    recovery: 20m
+    verify: 20m
+    total: 60m
+---
+# Optional on-demand forensic RecoveryRun pinning a specific VolumeSnapshot by static name.
+# Because spec.volumeSnapshots and spec.keepClusterFor are set, this run is automatically
+# isolated from RecoveryPolicy.status.lastDrill and cnpg_mint_drill_* SLA metrics.
+apiVersion: cnpg-mint.io/v1alpha1
+kind: RecoveryRun
+metadata:
+  name: orders-csi-snapshot-forensics
+  namespace: cnpg-mint-quarantine
+spec:
+  policyRef:
+    name: orders-csi-snapshot-dr
+  volumeSnapshots:
+    storage:
+      name: orders-pg-20261227020000
+  keepClusterFor: 2h

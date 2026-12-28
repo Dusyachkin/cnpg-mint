@@ -44,26 +44,30 @@ Taking continuous backups does not prove you can recover from them. Silent WAL a
 
 Instead of brittle ad-hoc cron scripts, **cnpg-mint** turns DR drills into a declarative, isolated Kubernetes loop:
 
-- **Native CNPG-I support**: built for modern CloudNativePG recovery via `plugin-barman-cloud` (`ObjectStore`) and generic CNPG-I external cluster plugins.
+- **Native CNPG-I & CSI `VolumeSnapshot` recovery**: built for modern CloudNativePG recovery via CNPG-I plugins (`plugin-barman-cloud` `ObjectStore`, `pgBackRest`, generic external cluster plugins), pure cold CSI `VolumeSnapshot` restores, and hybrid CSI `VolumeSnapshot` + WAL archive catch-up.
+- **Rolling PITR verification**: look back `6h` or `25h` on every scheduled drill via `targetTimeOffset` to verify older base backups and continuous mid-chain WAL replay without granting `cnpg-mint` S3 credentials.
 - **Real verification, not just pod readiness**: runs `pg_amcheck` for structural B-tree/heap integrity plus fail-closed read-only SQL assertions.
-- **Quarantine defense-in-depth**: strictly namespace-scoped RBAC (no `ClusterRole` on `Secret`), Pod Security Standards `restricted`, and an optional default-deny `NetworkPolicy` bundle where worker Jobs have zero egress to S3 or the Kubernetes API server.
+- **Quarantine defense-in-depth**: strictly namespace-scoped RBAC (no `ClusterRole` on `Secret` or `VolumeSnapshotContent`), Pod Security Standards `restricted`, and an optional default-deny `NetworkPolicy` bundle where worker Jobs have zero egress to S3 or the Kubernetes API server.
 - **Fleet-safe scheduling**: serialized concurrency queue (`--max-concurrent`), phase/total timeouts, and a Reaper that cleans up orphaned clusters and Jobs.
 
 ## Features
 
 - **Declarative DR drills** via `RecoveryPolicy` (cron schedule, concurrency policy, retention limits) and `RecoveryRun` (phase state machine: `Pending → Queued → Restoring → Verifying → CleaningUp → Succeeded/Failed`).
-- **On-demand forensics & PITR** via immutable `RecoveryRun` overrides (`recoveryTarget`, `keepClusterFor`, `skipVerify`) automatically isolated from `RecoveryPolicy.status.lastDrill` and Prometheus SLA metrics.
-- **CNPG-I plugin recovery** supporting `barman-cloud.cloudnative-pg.io` (`ObjectStore`) and generic CNPG external cluster plugins.
+- **Rolling PITR drills (`targetTimeOffset`)** anchored idempotently to `RecoveryRun.status.recoveryStartedAt` (`status.effectiveTargetTime`), enforcing `rpoThreshold` relative to the target window and updating `RecoveryPolicy.status.lastDrill` and `cnpg_mint_drill_*` SLA metrics on scheduled runs.
+- **On-demand forensics, PITR & snapshot overrides** via immutable `RecoveryRun` overrides (`recoveryTarget`, `volumeSnapshots`, `keepClusterFor`, `skipVerify`) automatically isolated from `RecoveryPolicy.status.lastDrill` and Prometheus SLA metrics.
+- **Flexible CNPG-I & CSI `VolumeSnapshot` sources**:
+  - CNPG-I backup plugins via `barmanObjectStore` (`barman-cloud.cloudnative-pg.io`) or generic `plugin` (`pgbackrest.cnpg.opera.com`, custom CNPG-I external cluster plugins).
+  - Pure cold CSI `VolumeSnapshot` restores and hybrid CSI `VolumeSnapshot` + WAL catch-up with static `name` or dynamic label `selector` (`status.readyToUse == true` and automatic `cnpg.io/backupName` / `groupByLabel` multi-volume pairing), plus dedicated `walStorageSize` and `tablespaces` PVC sizing.
 - **Automated verification worker (`cnpg-mint-worker`)**:
   - Structural B-tree / heap integrity checks via `pg_amcheck --install-missing` with optional schema/table filters (`includeSchemas`, `excludeSchemas`, `includeTables`, `excludeTables`) and sanitized failing relation diagnostics.
   - Optional `pg_dump --schema-only` catalog verification (`spec.verify.schemaCheck`) across non-template databases.
   - Opt-in built-in read-only DB health presets (`spec.verify.healthChecks`: `invalidIndexes`, `dataChecksums`, `expectedExtensions`).
   - Fail-closed read-only SQL assertions (`BEGIN TRANSACTION READ ONLY`, strictly expecting 1 row × 1 boolean column = `true`) with configurable policy and per-assertion `statementTimeout` (`30s` default) and per-assertion outcomes/timings (`status.drill.assertions`) without leaking row data into Kubernetes status.
   - Structured JSON stdout logs for every verification stage (zero PII or Postgres `DETAIL`).
-- **Measured RTO & technical RPO** extracted from PostgreSQL recovery logs (`rpoSource: Transaction`, with automatic `BaseBackup` fallback via `backup_label.old` for idle databases), evaluated against configurable `rtoThreshold` and `rpoThreshold`.
+- **Measured RTO & 3-tier technical RPO** extracted from PostgreSQL recovery logs (`rpoSource: Transaction`), falling back automatically to `backup_label.old` (`BaseBackup`) for idle databases or CSI `VolumeSnapshot.status.creationTime` (`VolumeSnapshot`) for pure cold snapshots, evaluated against configurable `rtoThreshold` and `rpoThreshold`.
 - **Serialized queue & Reaper**: prevents resource storms across many databases via `--max-concurrent`, enforces queue/recovery/verify/total timeouts, and garbage-collects orphaned clusters/jobs.
 - **Defense-in-depth security**:
-  - Strictly namespace-scoped RBAC (no `ClusterRole` on `Secret`).
+  - Strictly namespace-scoped RBAC (read-only `get;list` on `volumesnapshots` in the quarantine namespace; no `ClusterRole` on `Secret` or `VolumeSnapshotContent`).
   - Pod Security Standards (`restricted`) and OpenShift `restricted-v2` SCC (arbitrary UID) compatibility out of the box for both the controller and verification Jobs.
   - Optional default-deny quarantine `NetworkPolicy` bundle isolating ephemeral PostgreSQL pods and verification Jobs (worker pods have zero egress to S3 or the Kubernetes API server).
 - **Rich Kubernetes & Prometheus observability**: native Kubernetes `Events` on `RecoveryPolicy` and `RecoveryRun` transitions, structured phase durations (`status.timings`), and a cache-backed Prometheus collector with schedule-aware staleness gauges.
@@ -72,14 +76,14 @@ Instead of brittle ad-hoc cron scripts, **cnpg-mint** turns DR drills into a dec
 
 - Kubernetes `1.28+`
 - [CloudNativePG](https://cloudnative-pg.io/) operator installed
-- Read-only backup `ObjectStore` (e.g. via `plugin-barman-cloud`) configured in the quarantine namespace
+- Read-only backup `ObjectStore` / CNPG-I plugin CR (e.g. `plugin-barman-cloud`, `pgBackRest`) and/or CSI `VolumeSnapshot`s configured in the quarantine namespace
 
 | Component | Supported / Tested | Notes |
 |---|---|---|
 | Kubernetes / OpenShift | Kubernetes `1.28+`, OpenShift `4.12+` | Built against `k8s.io/api v0.37`; PSS `restricted` & OpenShift `restricted-v2` SCC compatible |
 | CloudNativePG | `postgresql.cnpg.io/v1` | Built against `cloudnative-pg/api v1.31.0` |
-| Backup Plugins | CNPG-I (`plugin-barman-cloud`, generic external cluster plugins) | Uses `ObjectStore` or generic CNPG-I plugin parameters |
-| PostgreSQL | `14` – `18` | Worker ships `postgresql-client-18` (`pg_amcheck`) and `pgx` |
+| Backup & Recovery Sources | CNPG-I (`plugin-barman-cloud`, `pgBackRest`, generic plugins) & CSI `VolumeSnapshot` | Archive-only, pure cold CSI `VolumeSnapshot`, or hybrid CSI `VolumeSnapshot` + WAL catch-up |
+| PostgreSQL | `14` – `18` | Worker ships `postgresql-client-18` (`pg_amcheck`, `pg_dump`) and `pgx` |
 
 ## Installation
 
@@ -242,9 +246,39 @@ runName: orders-db-dr-202612280300
 
 </details>
 
+## Rolling PITR drills (`targetTimeOffset`)
+
+Recovering exclusively to the latest WAL tip can miss a broken older base backup or a silent WAL archive gap right after yesterday's backup window. Configure `spec.source.recoveryTarget.targetTimeOffset` on a `RecoveryPolicy` to verify historical PITR continuity on every scheduled run without granting `cnpg-mint` S3 credentials:
+
+```yaml
+spec:
+  source:
+    barmanObjectStore:
+      objectStoreName: orders-prod-ro-store
+      serverName: orders-pg
+    recoveryTarget:
+      targetTimeOffset: 25h
+  verify:
+    rpoThreshold: 1h
+    requireRPO: true
+```
+
+- **Idempotent target anchoring:** When the `RecoveryRun` transitions from `Queued` to `Restoring`, `cnpg-mint` computes `effectiveTargetTime = status.recoveryStartedAt - targetTimeOffset` (persisted in `RecoveryRun.status.effectiveTargetTime` and recovered from the existing quarantine `Cluster` on retry so target timestamps never drift).
+- **Target-relative RPO & full SLA tracking:** `rpoSeconds` is measured relative to `status.effectiveTargetTime` (`max(0, effectiveTargetTime - recoveryPointTime)`), so `rpoThreshold: 1h` verifies that WAL replayed cleanly up to within 1 hour of the `25h` lookback target. Scheduled policy-level `targetTimeOffset` runs enforce `rpoThreshold` and update `RecoveryPolicy.status.lastDrill` and `cnpg_mint_drill_*` Prometheus SLA gauges — unlike one-off `RecoveryRun.spec.recoveryTarget` overrides, which remain SLA-isolated.
+
+## CSI `VolumeSnapshot` & CNPG-I plugin recovery (`pgBackRest`)
+
+In addition to `barmanObjectStore`, `RecoveryPolicy.spec.source` supports **pure cold CSI `VolumeSnapshot`s**, **hybrid CSI `VolumeSnapshot` + WAL archive catch-up**, and **any CNPG-I backup plugin** (`pgBackRest`, custom plugins):
+
+- **Pure cold CSI `VolumeSnapshot` (`spec.source.volumeSnapshots` only):** Clones `PGDATA` (plus optional `walStorage` and `tablespaceStorage`) directly from CSI `VolumeSnapshot`s in the quarantine namespace without object storage credentials. Because cold snapshots lack WAL recovery transaction logs and `backup_label.old`, `cnpg-mint` automatically derives `recoveryPointTime` and `rpoSeconds` from CSI-reported `VolumeSnapshot.status.creationTime` (`rpoSource: VolumeSnapshot`). See [examples/volumesnapshot/pure-csi-snapshot-policy.yaml](examples/volumesnapshot/pure-csi-snapshot-policy.yaml).
+- **Hybrid CSI `VolumeSnapshot` + WAL catch-up (`volumeSnapshots` + `barmanObjectStore` or `plugin`):** Restores multi-TB base volumes from CSI block storage in seconds and replays continuous WAL segments from your read-only archive (`rpoSource: Transaction` or `BaseBackup`). See [examples/volumesnapshot/hybrid-csi-snapshot-wal-policy.yaml](examples/volumesnapshot/hybrid-csi-snapshot-wal-policy.yaml).
+- **Dynamic `selector` vs. static `name` & multi-volume consistency:** Each snapshot reference accepts either a dynamic label `selector` (picking the newest `VolumeSnapshot` in the quarantine namespace with `status.readyToUse == true`, resolved into `RecoveryRun.status.volumeSnapshots`) or an explicit `name`. When `walStorage` or `tablespaceStorage` also uses `selector`, `cnpg-mint` pairs snapshots automatically by `cnpg.io/backupName` (when present on the `storage` snapshot) or an explicit `groupByLabel` so in-progress backups never mix volumes from different snapshots.
+- **Dedicated WAL & tablespace PVCs:** Set `spec.recovery.walStorageSize` (with optional `walStorageClassName`) when restoring cold `volumeSnapshots.walStorage` or when an online hot `PG_DATA` snapshot belongs to a production cluster that uses separate `walStorage`. Configure `spec.recovery.tablespaces` whenever `volumeSnapshots.tablespaceStorage` is used.
+- **`pgBackRest` & generic CNPG-I plugins (`spec.source.plugin`):** Pass any CNPG-I plugin identifier (`name: pgbackrest.cnpg.opera.com`) and `parameters` (`pgbackrestObjectName`, `stanza`, etc.) to `externalClusters` while keeping `Cluster.spec.plugins` and `isWALArchiver` empty so quarantine clusters never write to production repositories. See [examples/plugins/pgbackrest-policy.yaml](examples/plugins/pgbackrest-policy.yaml).
+
 ## On-demand forensics & PITR (`RecoveryRun` overrides)
 
-You can recover a backup to an exact Point-In-Time Recovery (PITR) target and retain the ephemeral quarantine cluster for interactive forensic inspection without modifying the parent `RecoveryPolicy`:
+You can recover a backup to an exact Point-In-Time Recovery (PITR) target or pin a specific CSI `VolumeSnapshot` and retain the ephemeral quarantine cluster for interactive forensic inspection without modifying the parent `RecoveryPolicy`:
 
 ```yaml
 apiVersion: cnpg-mint.io/v1alpha1
@@ -261,7 +295,7 @@ spec:
   keepClusterFor: 2h
 ```
 
-- **SLA metric isolation:** Any `RecoveryRun` that sets an override (`spec.recoveryTarget`, `spec.skipVerify: true`, or `spec.keepClusterFor > 0s`) is automatically isolated from `RecoveryPolicy.status.lastDrill` and the `cnpg_mint_drill_*` Prometheus SLA gauges. A manual `RecoveryRun` that specifies only `spec.policyRef` executes a standard drill and updates `lastDrill`.
+- **SLA metric isolation:** Any `RecoveryRun` that sets an override (`spec.recoveryTarget`, `spec.volumeSnapshots`, `spec.skipVerify: true`, or `spec.keepClusterFor > 0s`) is automatically isolated from `RecoveryPolicy.status.lastDrill` and the `cnpg_mint_drill_*` Prometheus SLA gauges. A manual `RecoveryRun` that specifies only `spec.policyRef` executes a standard drill and updates `lastDrill`.
 - **Inspecting inside quarantine:** You do not need to open port `5432` in `NetworkPolicy` to query a retained forensic cluster. Read `status.clusterName` from the `RecoveryRun` and `kubectl exec` directly into the primary pod:
 
 ```bash
@@ -283,7 +317,8 @@ kubectl delete recoveryrun orders-db-pitr-forensics -n cnpg-mint-quarantine
 
 Each `RecoveryPolicy` and `RecoveryRun` exposes structured diagnostic metadata and emits native Kubernetes `Events` across lifecycle transitions (`kubectl describe recoverypolicy <name>`, `kubectl describe recoveryrun <name>`):
 
-- **RPO source (`status.drill.rpoSource`):** Reports `Transaction` when technical RPO was derived from a recovered WAL transaction timestamp, or `BaseBackup` when an idle database had no post-backup WAL transactions and RPO fell back to `START WAL LOCATION` / `START TIME` in `backup_label.old`.
+- **RPO source (`status.drill.rpoSource`):** Reports `Transaction` when technical RPO was derived from a recovered WAL transaction timestamp, `BaseBackup` when an idle database had no post-backup WAL transactions and RPO fell back to `START WAL LOCATION` / `START TIME` in `backup_label.old`, or `VolumeSnapshot` when a pure cold CSI snapshot restore derived RPO from CSI-reported `VolumeSnapshot.status.creationTime`.
+- **Resolved PITR & snapshot targets (`status.effectiveTargetTime`, `status.volumeSnapshots`):** When `targetTimeOffset` is used, `RecoveryRun.status.effectiveTargetTime` records the concrete UTC recovery target timestamp (and RPO anchor). When `volumeSnapshots` is used, `RecoveryRun.status.volumeSnapshots` records the resolved `storage`, `walStorage`, and `tablespaceStorage` `VolumeSnapshot` names alongside the `storage` snapshot's CSI `creationTime`.
 - **Phase timings (`status.timings`):** Records `queueSeconds`, `restoreSeconds`, `verifySeconds`, `cleanupSeconds`, and `totalSeconds` (active execution time excluding queue wait).
 - **Per-check verification outcomes (`status.drill`):** Lists sanitized `name`, `database`, `passed`, `durationMillis`, and `message` (SQLSTATE or contract error, never raw row values or PostgreSQL `DETAIL`) for both `status.drill.assertions` and built-in `status.drill.healthChecks` (`healthChecksPassed`), alongside `amcheckDurationMillis`, `schemaCheckPassed`, and `schemaCheckDurationMillis`.
 
@@ -294,7 +329,7 @@ Each `RecoveryPolicy` and `RecoveryRun` exposes structured diagnostic metadata a
 | `cnpg_mint_drill_status` | Gauge | `policy`, `policy_namespace` | Latest drill result (`1` = passed, `0` = failed) |
 | `cnpg_mint_drill_last_success_timestamp_seconds` | Gauge | `policy`, `policy_namespace` | Unix timestamp of the last successful DR drill |
 | `cnpg_mint_drill_rto_seconds` | Gauge | `policy`, `policy_namespace` | Time from restore start to a healthy cluster |
-| `cnpg_mint_drill_rpo_seconds` | Gauge | `policy`, `policy_namespace` | Age of the recovery point from PostgreSQL logs or `backup_label.old` |
+| `cnpg_mint_drill_rpo_seconds` | Gauge | `policy`, `policy_namespace` | Age of the recovery point (vs `effectiveTargetTime` or `recoveryStartedAt`) from WAL logs, `backup_label.old`, or CSI `VolumeSnapshot` |
 | `cnpg_mint_policy_schedule_valid` | Gauge | `policy`, `policy_namespace` | Whether the `RecoveryPolicy` cron schedule is valid (`1` = valid, `0` = invalid) |
 | `cnpg_mint_policy_suspended` | Gauge | `policy`, `policy_namespace` | Whether the `RecoveryPolicy` is suspended (`1` = suspended, `0` = active) |
 | `cnpg_mint_policy_created_timestamp_seconds` | Gauge | `policy`, `policy_namespace` | Unix timestamp when the `RecoveryPolicy` was created |
@@ -304,7 +339,7 @@ Each `RecoveryPolicy` and `RecoveryRun` exposes structured diagnostic metadata a
 | `cnpg_mint_runs_total` | Counter | `policy`, `policy_namespace`, `phase`, `result` | Total completed `RecoveryRun` transitions (`succeeded` / `failed`) |
 
 > [!NOTE]
-> For idle databases with no post-backup WAL transactions, `cnpg-mint` automatically falls back to the base backup timestamp in `backup_label.old` (`rpoSource: BaseBackup`). When recovery logs are read cleanly and neither a transaction timestamp nor `backup_label.old` timestamp is present, the operator skips the RPO threshold check and omits `cnpg_mint_drill_rpo_seconds` unless `spec.verify.requireRPO: true` is set. Log-read errors fail closed whenever `rpoThreshold` or `requireRPO` is configured.
+> `cnpg-mint` resolves RPO in three tiers (`Transaction` → `BaseBackup` via `backup_label.old` → `VolumeSnapshot` via CSI `status.creationTime`), anchored to `status.effectiveTargetTime` when `targetTimeOffset` is configured or `status.recoveryStartedAt` otherwise. When recovery logs are read cleanly and none of these timestamps is present, the operator skips the RPO threshold check and omits `cnpg_mint_drill_rpo_seconds` unless `spec.verify.requireRPO: true` is set. Log-read errors fail closed whenever `rpoThreshold` or `requireRPO` is configured.
 
 A ready-to-use Prometheus Operator `PrometheusRule` example (alerting on failed drills, dynamically overdue scheduled drills via `cnpg_mint_policy_next_due_timestamp_seconds` + `staleGraceSeconds`, repeated run failures, and invalid cron schedules) is provided in [examples/monitoring/prometheusrule.yaml](examples/monitoring/prometheusrule.yaml), alongside a pre-built Grafana dashboard in [examples/monitoring/grafana-dashboard.json](examples/monitoring/grafana-dashboard.json) (also installable via Helm with `--set metrics.grafanaDashboard.enabled=true`):
 
@@ -315,8 +350,8 @@ kubectl apply -f examples/monitoring/prometheusrule.yaml
 ## Known limitations
 
 - **Alpha API (`v1alpha1`)**: CRD fields and Helm values may change before `v1beta1`.
-- **CNPG-I recovery only**: `cnpg-mint` targets modern CNPG-I backup plugins (`barmancloud.cnpg.io/v1` `ObjectStore` and generic CNPG-I plugins) rather than the deprecated in-tree `barmanObjectStore` block on `Cluster`.
-- **Storage headroom**: Each active DR drill provisions a full ephemeral PVC in the quarantine namespace (`spec.recovery.storageSize`). Use `--max-concurrent` (default `1`) to bound storage and compute usage across many databases.
+- **CNPG-I and CSI `VolumeSnapshot` recovery**: `cnpg-mint` targets modern CNPG-I backup plugins (`barmancloud.cnpg.io/v1` `ObjectStore`, `pgBackRest`, and generic CNPG-I plugins) and CSI `VolumeSnapshot`s (`snapshot.storage.k8s.io/v1`) rather than the deprecated in-tree `barmanObjectStore` block on `Cluster`.
+- **Storage headroom**: Each active DR drill provisions ephemeral PVCs in the quarantine namespace (`spec.recovery.storageSize`, plus optional `walStorageSize` and `tablespaces`). Use `--max-concurrent` (default `1`) to bound storage and compute usage across many databases.
 - **No PII anonymization / clone distribution yet**: `v0.2` focuses strictly on DR verification and quarantine forensics. See [ROADMAP.md](ROADMAP.md) for upcoming milestones.
 
 ## Development

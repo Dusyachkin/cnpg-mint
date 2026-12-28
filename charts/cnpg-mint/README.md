@@ -4,14 +4,14 @@
 
 Automated disaster recovery (DR) verification operator for [CloudNativePG](https://cloudnative-pg.io/).
 
-**cnpg-mint** periodically restores PostgreSQL backups into an isolated quarantine namespace, runs structural corruption checks (`pg_amcheck`) and fail-closed read-only SQL assertions, measures real **RTO** and **RPO** from PostgreSQL recovery logs, exports Prometheus metrics, and cleans up all ephemeral resources automatically.
+**cnpg-mint** periodically restores PostgreSQL backups (via CNPG-I plugins such as `plugin-barman-cloud` and `pgBackRest`, pure cold CSI `VolumeSnapshot`s, or hybrid CSI `VolumeSnapshot` + WAL catch-up, including rolling `targetTimeOffset` PITR drills) into an isolated quarantine namespace, runs structural corruption checks (`pg_amcheck`) and fail-closed read-only SQL assertions, measures real **RTO** and **RPO**, exports Prometheus metrics, and cleans up all ephemeral resources automatically.
 
 ## Prerequisites
 
 - Kubernetes `1.28+`
 - Helm `3.14+`
 - [CloudNativePG](https://cloudnative-pg.io/) operator installed
-- A dedicated **read-only** `ObjectStore` (e.g., via `plugin-barman-cloud`) in the quarantine namespace
+- A dedicated **read-only** backup source in the quarantine namespace: an `ObjectStore` (`plugin-barman-cloud`), a CNPG-I plugin CR (e.g., `pgBackRest`), and/or CSI `VolumeSnapshot`s (`snapshot.storage.k8s.io/v1`)
 
 ## Installing the Chart
 
@@ -46,7 +46,19 @@ helm show crds oci://ghcr.io/dusyachkin/charts/cnpg-mint --version 0.2.2 \
   | kubectl apply --server-side --force-conflicts -f -
 ```
 
-> **Note:** `--force-conflicts` transfers field ownership cleanly if the CRDs were previously installed with client-side `helm install` or `kubectl apply`. If you deploy via ArgoCD, add `ServerSideApply=true` to `spec.syncPolicy.syncOptions` so ArgoCD applies `crds/` updates during sync without hitting the 262 KiB `last-applied-configuration` annotation limit. In a single multi-source ArgoCD `Application` that manages both the chart and `RecoveryPolicy` manifests, do **not** bump the chart version to a release with new CRD fields and use those fields in `RecoveryPolicy` in the same commit — ArgoCD validates manifests against the cluster's current CRD schema before applying updates (failing with `ComparisonError: field not declared in schema`). Either use a two-step commit (bump the chart and sync first, then enable the new fields) or pre-apply the updated CRDs with `kubectl apply --server-side` beforehand.
+> **Note:** `--force-conflicts` transfers field ownership cleanly if the CRDs were previously installed with client-side `helm install` or `kubectl apply`. If you deploy via ArgoCD, add `ServerSideApply=true` to `spec.syncPolicy.syncOptions` so ArgoCD applies `crds/` updates during sync without hitting the 262 KiB `last-applied-configuration` annotation limit.
+
+> [!WARNING]
+> **Single Multi-Source ArgoCD `Application` — Two-Step CRD Upgrade Required:**
+> If a single multi-source ArgoCD `Application` manages **both** the `cnpg-mint` Helm chart and `RecoveryPolicy` / `RecoveryRun` manifests, do **not** bump `targetRevision` to a release containing new CRD fields (such as `targetTimeOffset`, `volumeSnapshots`, `walStorageSize`, or `tablespaces`) and adopt those fields in the same Git commit. ArgoCD dry-run validates all manifests against the cluster's currently installed CRD schema *before* applying the chart's updated CRDs, failing sync with `ComparisonError: field not declared in schema`. Always either:
+> 1. **Use a two-step commit:** bump `targetRevision` and let ArgoCD sync the updated CRDs first, then commit the `RecoveryPolicy` / `RecoveryRun` changes using the new fields; or
+> 2. **Pre-apply the updated CRDs** out-of-band with `kubectl apply --server-side --force-conflicts` prior to pushing the combined commit.
+
+### Upgrading from `v0.2.2` (Upcoming Release)
+
+1. **Apply updated CRDs first** via Server-Side Apply (adds `recoveryTarget.targetTimeOffset`, `source.volumeSnapshots`, `RecoveryRun.spec.volumeSnapshots`, `recovery.{walStorageSize,walStorageClassName,tablespaces}`, `rpoSource: VolumeSnapshot`, `RecoveryRun.status.effectiveTargetTime`, and `RecoveryRun.status.volumeSnapshots`). All existing `v0.2.2` `RecoveryPolicy` and `RecoveryRun` resources remain 100% backward-compatible.
+2. **Namespace-scoped `VolumeSnapshot` RBAC:** When `rbac.create: true` (default), the namespace-scoped manager `Role` (`<fullname>-manager-role`) adds read-only `get` and `list` verbs on `snapshot.storage.k8s.io/volumesnapshots` in `.Release.Namespace` (no `ClusterRole` permissions on `volumesnapshots`, `volumesnapshotcontents`, or `secrets` are created). If you manage RBAC externally (`rbac.create: false`), add `get;list` on `snapshot.storage.k8s.io/volumesnapshots` to your quarantine `Role` before using `volumeSnapshots`.
+3. **ArgoCD multi-source sequencing:** Follow the two-step upgrade callout above before referencing `targetTimeOffset`, `volumeSnapshots`, `walStorageSize`, or `tablespaces` in GitOps manifests.
 
 ### Upgrading from `v0.2.1`
 
@@ -169,9 +181,15 @@ spec:
         query: "SELECT EXISTS (SELECT 1 FROM public.orders)"
 ```
 
+## Rolling PITR, CSI `VolumeSnapshot` & `pgBackRest` Recovery
+
+- **Rolling PITR drills (`spec.source.recoveryTarget.targetTimeOffset`):** Set a relative lookback window (for example `targetTimeOffset: 25h` paired with `verify.rpoThreshold: 1h`) on `RecoveryPolicy` to continuously verify older base backups and WAL chain continuity. `cnpg-mint` anchors `effectiveTargetTime = status.recoveryStartedAt - targetTimeOffset` (`RecoveryRun.status.effectiveTargetTime`), evaluates `rpoSeconds` relative to `effectiveTargetTime`, and updates `RecoveryPolicy.status.lastDrill` and `cnpg_mint_drill_*` SLA metrics.
+- **Pure & hybrid CSI `VolumeSnapshot` recovery (`spec.source.volumeSnapshots`):** Restore from CSI `VolumeSnapshot`s in the quarantine namespace either standalone (pure cold snapshot restore with `rpoSource: VolumeSnapshot`) or combined with `barmanObjectStore` / `plugin` for fast multi-TB block restore + WAL replay. Snapshot references support both static `name` and dynamic label `selector` (`status.readyToUse == true`, paired automatically across `storage`, `walStorage`, and `tablespaceStorage` via `cnpg.io/backupName` or `groupByLabel`), plus `spec.recovery.{walStorageSize,tablespaces}` for dedicated PVCs. See [`examples/volumesnapshot/`](https://github.com/Dusyachkin/cnpg-mint/tree/main/examples/volumesnapshot).
+- **`pgBackRest` & generic CNPG-I plugins (`spec.source.plugin`):** Configure `pgbackrest.cnpg.opera.com` or any CNPG-I external cluster backup plugin with read-only repository credentials. See [`examples/plugins/pgbackrest-policy.yaml`](https://github.com/Dusyachkin/cnpg-mint/blob/main/examples/plugins/pgbackrest-policy.yaml).
+
 ## On-Demand Forensics & PITR (`RecoveryRun` Overrides)
 
-To recover a database to a specific Point-In-Time Recovery (PITR) target and retain the restored cluster in quarantine for interactive inspection, create a `RecoveryRun` with overrides:
+To recover a database to a specific Point-In-Time Recovery (PITR) target (or override `spec.volumeSnapshots`) and retain the restored cluster in quarantine for interactive inspection, create a `RecoveryRun` with overrides:
 
 ```yaml
 apiVersion: cnpg-mint.io/v1alpha1
@@ -188,7 +206,7 @@ spec:
   keepClusterFor: 2h
 ```
 
-- **SLA isolation:** Runs specifying `recoveryTarget`, `skipVerify: true`, or `keepClusterFor` are automatically excluded from `RecoveryPolicy.status.lastDrill` and `cnpg_mint_drill_*` Prometheus SLA gauges. A manual `RecoveryRun` with only `spec.policyRef` updates `lastDrill` normally.
+- **SLA isolation:** Runs specifying `recoveryTarget`, `volumeSnapshots`, `skipVerify: true`, or `keepClusterFor` are automatically excluded from `RecoveryPolicy.status.lastDrill` and `cnpg_mint_drill_*` Prometheus SLA gauges. A manual `RecoveryRun` with only `spec.policyRef` updates `lastDrill` normally.
 - **Inspecting inside quarantine (no port `5432` `NetworkPolicy` exposure required):** Read `status.clusterName` from the `RecoveryRun` and open an interactive `psql` shell directly in the primary pod:
 
 ```bash
@@ -204,7 +222,7 @@ kubectl delete recoveryrun orders-db-pitr-forensics -n cnpg-mint-quarantine
 ## Observability (`status`, Kubernetes `Events`, and Prometheus Metrics)
 
 - **Native Kubernetes `Events`:** Emitted on `RecoveryPolicy` and `RecoveryRun` lifecycle transitions (`kubectl describe recoverypolicy`, `kubectl describe recoveryrun`).
-- **RPO source & idle database fallback:** `status.drill.rpoSource` (and `RecoveryPolicy.status.lastDrill.rpoSource`) records `Transaction` when derived from recovered WAL transaction logs, or `BaseBackup` when an idle database falls back to `backup_label.old`.
+- **3-tier RPO source & rolling PITR / snapshot status:** `status.drill.rpoSource` (and `RecoveryPolicy.status.lastDrill.rpoSource`) records `Transaction` when derived from recovered WAL transaction logs, `BaseBackup` when an idle database falls back to `backup_label.old`, or `VolumeSnapshot` when a pure cold CSI snapshot restore falls back to CSI-reported `VolumeSnapshot.status.creationTime`. `RecoveryRun.status.effectiveTargetTime` records the resolved UTC target timestamp (and RPO anchor) for `targetTimeOffset` runs, and `RecoveryRun.status.volumeSnapshots` records the resolved CSI `VolumeSnapshot` names and `creationTime`.
 - **Structured timings & per-check verification results:** `RecoveryRun.status.timings` reports `queueSeconds`, `restoreSeconds`, `verifySeconds`, `cleanupSeconds`, and `totalSeconds`; `status.drill` reports sanitized per-check `name`, `database`, `passed`, `durationMillis`, and `message` for `assertions` and opt-in `healthChecks` (`healthChecksPassed`), alongside `amcheckDurationMillis`, `schemaCheckPassed`, and `schemaCheckDurationMillis`.
 - **Dynamic schedule SLA metrics:** In addition to `cnpg_mint_drill_*` and `cnpg_mint_runs_total`, the controller exports `cnpg_mint_policy_expected_interval_seconds`, `cnpg_mint_policy_next_schedule_timestamp_seconds`, and `cnpg_mint_policy_next_due_timestamp_seconds` so `CnpgMintDrillStale` adapts automatically to daily, weekly, or monthly cron schedules using `metrics.prometheusRule.staleGraceSeconds`.
 
@@ -394,5 +412,7 @@ The following table lists the configurable parameters of the `cnpg-mint` chart a
 ## Links
 
 - [GitHub Repository](https://github.com/Dusyachkin/cnpg-mint)
+- [CSI VolumeSnapshot Recovery Examples](https://github.com/Dusyachkin/cnpg-mint/tree/main/examples/volumesnapshot)
+- [pgBackRest & CNPG-I Plugin Recovery Examples](https://github.com/Dusyachkin/cnpg-mint/blob/main/examples/plugins/pgbackrest-policy.yaml)
 - [PrometheusRule Alerting Examples](https://github.com/Dusyachkin/cnpg-mint/blob/main/examples/monitoring/prometheusrule.yaml)
 - [Security Policy](https://github.com/Dusyachkin/cnpg-mint/blob/main/SECURITY.md)
